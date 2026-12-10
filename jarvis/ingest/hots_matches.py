@@ -15,6 +15,7 @@ storm-codex), so no consumer group is needed on this hop.
 from __future__ import annotations
 
 import json
+import threading
 from datetime import UTC, datetime
 from typing import Any
 
@@ -22,23 +23,45 @@ from jarvis import ids
 from jarvis.config import get_settings
 from jarvis.events.models import Event, Severity
 from jarvis.events.stream import get_redis, publish_event
+from jarvis.security.sanitize import sanitize
 
 
 def _parse_dt(value: Any) -> datetime:
     if isinstance(value, str):
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
         except ValueError:
             pass
     return datetime.now(UTC)
 
 
-def to_event(msg: dict) -> Event | None:
-    """storm-codex domain message → spine `Event`. None if it carries no match id."""
+def _sanitize_players(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for p in raw:
+        if not isinstance(p, dict):
+            continue
+        item = dict(p)
+        if isinstance(item.get("name"), str):
+            item["name"] = sanitize(item["name"])
+        if isinstance(item.get("hero"), str):
+            item["hero"] = sanitize(item["hero"])
+        out.append(item)
+    return out
+
+
+def to_event(msg: Any) -> Event | None:
+    """storm-codex domain message → spine `Event`. None if it carries no valid match id."""
+    if not isinstance(msg, dict):
+        return None
     data = msg.get("data") if isinstance(msg.get("data"), dict) else msg
     match_id = data.get("match_id")
-    if match_id is None:
+    if match_id is None or (isinstance(match_id, str) and not match_id.strip()):
         return None
+    raw_map = data.get("map")
+    map_name = sanitize(raw_map) if isinstance(raw_map, str) else raw_map
     return Event(
         type="hots.match_completed",
         severity=Severity.info,
@@ -48,16 +71,18 @@ def to_event(msg: dict) -> Event | None:
         correlation_id=str(msg.get("correlation_id") or ids.new_id(ids.CORRELATION)),
         payload={
             "match_id": match_id,
-            "map": data.get("map"),
+            "map": map_name,
             "mode": data.get("mode"),
             "length": data.get("length"),
             "winner": data.get("winner"),
-            "players": data.get("players", []),
+            "players": _sanitize_players(data.get("players")),
         },
     )
 
 
-def run_hots_match_ingester(once: bool = False) -> None:
+def run_hots_match_ingester(
+    once: bool = False, *, stop: threading.Event | None = None
+) -> None:
     """Subscribe to the storm-codex channel and bridge each match message into the spine.
 
     `once=True` processes a single message (or returns after a short idle) — for `--once` tests.
@@ -68,20 +93,30 @@ def run_hots_match_ingester(once: bool = False) -> None:
     pubsub.subscribe(s.storm_codex_match_channel)
     print(f"[hots_matches] subscribed to {s.storm_codex_match_channel}", flush=True)
 
-    while True:
-        raw = pubsub.get_message(timeout=5.0)
-        if raw is None:
-            if once:
-                return
-            continue
-        if raw.get("type") != "message":
-            continue
-        try:
-            event = to_event(json.loads(raw["data"]))
+    try:
+        while not (stop and stop.is_set()):
+            raw = pubsub.get_message(timeout=1.0)
+            if raw is None:
+                if once:
+                    return
+                continue
+            if raw.get("type") != "message":
+                continue
+            try:
+                event = to_event(json.loads(raw["data"]))
+            except Exception as exc:  # noqa: BLE001 — never let one bad message kill the bridge
+                print(f"[hots_matches] bad message dropped: {exc!r}", flush=True)
+                if once:
+                    return
+                continue
             if event is not None:
+                # Let Redis publish errors propagate so supervisor restarts/reconnects cleanly.
                 publish_event(r, event)
                 print(f"[hots_matches] match {event.payload['match_id']} → spine", flush=True)
-        except Exception as exc:  # noqa: BLE001 — never let one bad message kill the bridge
-            print(f"[hots_matches] bad message dropped: {exc!r}", flush=True)
-        if once:
-            return
+            if once:
+                return
+    finally:
+        try:
+            pubsub.close()
+        except Exception:  # noqa: BLE001
+            pass

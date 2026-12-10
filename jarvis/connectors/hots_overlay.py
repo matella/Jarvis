@@ -27,7 +27,13 @@ def _get(path: str, *, timeout: float = 6.0) -> Any:
         raise ValueError("hots_overlay_url not configured")
     if not allowed(_host()):
         raise ValueError(f"egress to {_host()} not allowlisted")
-    return json.loads(guarded_request(f"{_base()}{path}", timeout=timeout).read())
+    resp = guarded_request(f"{_base()}{path}", timeout=timeout)
+    try:
+        return json.loads(resp.read())
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
 
 
 def reachable() -> bool:
@@ -42,6 +48,8 @@ def recent_matches(limit: int = 10) -> list[dict[str, Any]]:
     """Recent matches from the overlay. Tolerant to the response shape (list or wrapped)."""
     data = _get("/api/recent")
     if isinstance(data, dict):
+        if not data or "error" in data:
+            return []
         for key in ("games", "matches", "recent", "data", "items"):
             if isinstance(data.get(key), list):
                 data = data[key]

@@ -17,7 +17,12 @@ from jarvis.config import get_settings
 from jarvis.db import connect as jarvis_connect
 from jarvis.news import repository as repo
 
-_TZ = ZoneInfo("Europe/Brussels")  # editions are dated by the operator's local calendar day
+_DDL_INITIALIZED: set[str] = set()
+
+
+def _edition_tz() -> ZoneInfo:
+    name = getattr(get_settings(), "news_timezone", "Europe/Brussels") or "Europe/Brussels"
+    return ZoneInfo(name)
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS published_stories (
@@ -100,7 +105,12 @@ def _status_snapshot(jc: psycopg.Connection) -> dict:
     synth_eta_min = (round(synth_cycles * s.news_synthesize_interval_s / 60, 1)
                      if syn["awaiting_synthesis"] else 0)
     dl = s.news_default_lang
-    awaiting_tr = one(f"SELECT count(*) n FROM news_stories WHERE lang <> '{dl}' AND title_fr = ''")
+    awaiting_tr = jc.execute(
+        "SELECT count(*) n FROM news_stories WHERE lang <> %s AND title_fr = ''", (dl,)
+    ).fetchone()["n"]
+    translated = jc.execute(
+        "SELECT count(*) n FROM news_stories WHERE lang <> %s AND title_fr <> ''", (dl,)
+    ).fetchone()["n"]
     return {
         "articles": one("SELECT count(*) n FROM news_articles"),
         "pending": pending,
@@ -108,8 +118,7 @@ def _status_snapshot(jc: psycopg.Connection) -> dict:
         "multi_source": one("SELECT count(*) n FROM news_stories WHERE source_count > 1"),
         "synthesized": syn["synthesized"],
         "awaiting_synthesis": syn["awaiting_synthesis"],
-        "translated": one(f"SELECT count(*) n FROM news_stories WHERE lang <> '{dl}' "
-                          "AND title_fr <> ''"),
+        "translated": translated,
         "awaiting_translation": awaiting_tr,
         "default_lang": dl,
         "process_eta_min": process_eta_min,
@@ -125,6 +134,7 @@ def publish_stories(limit: int = 5000) -> int:
     url = get_settings().world_news_db_url
     if not url:
         return 0
+    tz = _edition_tz()
     with jarvis_connect() as jc:
         repo.prune_empty_stories(jc)  # drop orphan stories before publishing the read-model
         jc.commit()
@@ -136,24 +146,25 @@ def publish_stories(limit: int = 5000) -> int:
         threads = repo.story_threads(jc, ids)       # related stories — "follow the subject" thread
         stats = _status_snapshot(jc)
     with psycopg.connect(url) as sc:
-        sc.execute(_DDL)
-        sc.execute(_STATUS_DDL)
+        if url not in _DDL_INITIALIZED:
+            sc.execute(_DDL)
+            sc.execute(_STATUS_DDL)
+            _DDL_INITIALIZED.add(url)
         for s in stories:
             body = s.synthesized_body or summaries.get(s.id, "")  # full synthesis, else tier-A
             # French is the default view; fall back to the original until it's translated (or if
             # the story is already French). The site can still reveal the original via the toggle.
             title_fr = s.title_fr or s.title
             body_fr = s.body_fr or body
-            edition = s.created_at.astimezone(_TZ).date() if s.created_at else None
+            edition = s.created_at.astimezone(tz).date() if s.created_at else None
             sc.execute(_UPSERT, (s.id, s.lang, s.title, body, title_fr, body_fr,
                                  topics.get(s.id, ""), Json(s.claims_json),
                                  Json(s.disagreements_json), s.source_count, s.origin_count,
                                  bool(s.synthesized_body), Json(sources.get(s.id, [])),
                                  Json(s.disagreements_fr), edition, threads.get(s.id, [])))
-        # Reconcile: keep exactly the engine's set — drop only stories the engine itself pruned
-        # (the archive keeps every edition, so with keep-everything retention this removes nothing).
-        # Guard on a non-empty set (an empty array would match ALL rows and wipe the table).
-        if stories:
+        # Reconcile ONLY when we fetched the full set (< limit) so growing past `limit` never
+        # silently wipes older archived editions. Guard on non-empty to prevent wiping on empty.
+        if stories and len(stories) < limit:
             sc.execute("DELETE FROM published_stories WHERE id <> ALL(%s)",
                        ([s.id for s in stories],))
         sc.execute(_STATUS_UPSERT, (Json(stats),))

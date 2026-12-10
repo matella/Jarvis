@@ -22,6 +22,15 @@ def _host() -> str:
     return _base().split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
 
 
+def _read_close(resp: Any) -> bytes:
+    try:
+        return resp.read()
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
+
+
 def _auth() -> str | None:
     """A session id, or None (no password configured / wrong password / unreachable)."""
     pw = get_settings().pihole_password
@@ -31,14 +40,16 @@ def _auth() -> str | None:
         body = json.dumps({"password": pw}).encode()
         resp = guarded_request(f"{_base()}/api/auth", data=body,
                                headers={"Content-Type": "application/json"}, timeout=6.0)
-        return (json.loads(resp.read()).get("session") or {}).get("sid")
+        return (json.loads(_read_close(resp)).get("session") or {}).get("sid")
     except Exception:  # noqa: BLE001 — any failure → unauthenticated
         return None
 
 
 def _logout(sid: str) -> None:
-    try:  # DELETE via method override isn't worth a custom opener — v6 accepts GET logout too
-        guarded_request(f"{_base()}/api/logout", headers={"sid": sid}, timeout=4.0)
+    try:  # Pi-hole v6 deletes sessions via DELETE /api/auth with the sid header
+        resp = guarded_request(f"{_base()}/api/auth", headers={"sid": sid},
+                               method="DELETE", timeout=4.0)
+        _read_close(resp)
     except Exception:  # noqa: BLE001 — best-effort; sessions also expire on their own
         pass
 
@@ -59,7 +70,7 @@ def summary() -> dict[str, Any]:
         return {}
     try:
         resp = guarded_request(f"{_base()}/api/stats/summary", headers={"sid": sid}, timeout=6.0)
-        d = json.loads(resp.read())
+        d = json.loads(_read_close(resp))
         q = d.get("queries") or {}
         return {
             "queries_today": q.get("total"),

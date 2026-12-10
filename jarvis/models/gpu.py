@@ -19,11 +19,17 @@ _GIB = 1024 ** 3
 
 
 def _expires_in_s(raw: object) -> int | None:
-    """Seconds until Ollama auto-unloads this model (keep-alive countdown), or None if unknown."""
+    """Seconds until Ollama auto-unloads this model (keep-alive countdown), or None if unknown or
+    permanent residency (Go zero-time `0001-01-01T00:00:00Z`)."""
     if not raw:
         return None
     try:
-        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if isinstance(raw, datetime):
+            dt = raw
+        else:
+            dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.year <= 1:
+            return None  # Ollama sentinel for keep_alive=-1 (never auto-evicts)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
         return max(0, int((dt - datetime.now(UTC)).total_seconds()))
@@ -65,20 +71,28 @@ def gpu_status() -> dict:
     }
 
 
+def status_or_none() -> dict | None:
+    """Single-call GPU occupancy snapshot, or None when Ollama is unreachable (no TOCTOU)."""
+    try:
+        return gpu_status()
+    except Exception:  # noqa: BLE001 — any error → unreachable
+        return None
+
+
 def free() -> list[str]:
     """Evict every resident model now (Ollama keep_alive=0) and return the names freed. A
     user-commanded, deterministic, reversible runtime op — the model reloads automatically on its
     next request — so it manages the runtime without crossing the LLM→infrastructure boundary."""
-    freed = [m["model"] for m in resident_models()]
-    for name in freed:
-        client.unload(name)
+    models = [m["model"] for m in resident_models()]
+    freed: list[str] = []
+    for name in models:
+        res = client.unload(name)
+        # Treat None (e.g. unit-test monkeypatch returning None) and True as evicted; False = failed
+        if res is not False:
+            freed.append(name)
     return freed
 
 
 def reachable() -> bool:
     """True if the Ollama runtime answers — the presenter's live failure check."""
-    try:
-        gpu_status()
-        return True
-    except Exception:  # noqa: BLE001 — any error → unreachable
-        return False
+    return status_or_none() is not None

@@ -23,6 +23,13 @@ def get_client() -> Client:
     return Client(host=s.ollama_url, timeout=s.ollama_timeout_s)
 
 
+@lru_cache
+def _get_fast_client() -> Client:
+    """Short-timeout client for quick control/introspection calls (/api/ps, /api/tags, unload)."""
+    s = get_settings()
+    return Client(host=s.ollama_url, timeout=min(5.0, float(s.ollama_timeout_s)))
+
+
 def _as_dict(obj: Any) -> dict:
     if hasattr(obj, "model_dump"):
         return obj.model_dump()
@@ -61,7 +68,7 @@ def embeddings(model: str, text: str) -> list[float]:
 
 def ps() -> list[str]:
     """Names of models currently loaded in VRAM."""
-    resp = _as_dict(get_client().ps())
+    resp = _as_dict(_get_fast_client().ps())
     names = [(m.get("model") or m.get("name")) for m in resp.get("models", [])]
     return [n for n in names if n]
 
@@ -69,20 +76,27 @@ def ps() -> list[str]:
 def ps_detail() -> list[dict]:
     """Full detail of each model resident in VRAM (name, size, size_vram, expires_at) — the source
     for GPU-occupancy reporting. Each row is normalized to a plain dict."""
-    resp = _as_dict(get_client().ps())
+    resp = _as_dict(_get_fast_client().ps())
     return [_as_dict(m) for m in resp.get("models", [])]
 
 
 def list_models() -> list[str]:
     """All models pulled on the host (Ollama `/api/tags`) — the homelab's available model menu."""
-    resp = _as_dict(get_client().list())
+    resp = _as_dict(_get_fast_client().list())
     names = [(m.get("model") or m.get("name")) for m in resp.get("models", [])]
     return sorted(n for n in names if n)
 
 
-def unload(model: str) -> None:
-    """Ask Ollama to evict a model now (keep_alive=0). Best-effort."""
+def unload(model: str) -> bool:
+    """Ask Ollama to evict a model now (keep_alive=0). Falls back to `/api/embed` for embedding-
+    only models (which reject `/api/generate` with HTTP 400). Returns True if eviction succeeded."""
+    c = _get_fast_client()
     try:
-        get_client().generate(model=model, keep_alive=0)
-    except Exception:
-        pass
+        c.generate(model=model, keep_alive=0)
+        return True
+    except Exception:  # noqa: BLE001 — embedding-only models reject /api/generate
+        try:
+            c.embed(model=model, input="", keep_alive=0)
+            return True
+        except Exception:  # noqa: BLE001 — best-effort fallback
+            return False

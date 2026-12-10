@@ -21,9 +21,13 @@ def process_pending() -> int:
     with db.connect() as conn:
         for article_id in repo.pending_article_ids(conn, limit=20):
             try:
-                reactor.process_article(conn, article_id)
-                conn.commit()  # commit per article so the new story is INDEXED before the next
-                done += 1      # one is clustered against — otherwise same-batch dupes never merge
+                story_id = reactor.process_article(conn, article_id)
+                if story_id is not None:
+                    # Commit per article so the new story is indexed before clustering the next one
+                    conn.commit()
+                    done += 1
+                else:
+                    conn.rollback()
             except Exception:  # noqa: BLE001 — one bad article must not stall the backlog
                 conn.rollback()
                 continue
@@ -76,6 +80,11 @@ def translate_pending(limit: int = 8) -> int:
             try:
                 title_fr, body_fr, dis_fr = translate.translate_to_fr(
                     st.title, body, st.disagreements_json)
+                # Guard against fallback-returned untranslated source text poisoning the cache
+                # (would otherwise permanently skip the story on future cycles).
+                if title_fr == st.title and body_fr == body:
+                    conn.rollback()
+                    continue
                 r.set_translation(conn, st.id, title_fr=title_fr, body_fr=body_fr,
                                   h=translate.source_hash(st.title, body), disagreements_fr=dis_fr)
                 conn.commit()

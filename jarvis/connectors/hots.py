@@ -27,7 +27,13 @@ def _get(path: str, *, timeout: float = 8.0) -> Any:
         raise ValueError("hots_api_url not configured")
     if not allowed(_host()):
         raise ValueError(f"egress to {_host()} not allowlisted")
-    return json.loads(guarded_request(f"{_base()}{path}", timeout=timeout).read())
+    resp = guarded_request(f"{_base()}{path}", timeout=timeout)
+    try:
+        return json.loads(resp.read())
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
 
 
 def reachable() -> bool:
@@ -39,8 +45,16 @@ def reachable() -> bool:
         return False
 
 
+def _items(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        return raw.get("items") or []
+    return []
+
+
 def latest_patches(limit: int = 10) -> list[dict[str, Any]]:
-    items = _get("/api/patches").get("items", [])
+    items = _items(_get("/api/patches"))
     return [
         {
             "patch": p.get("patchName"),
@@ -50,12 +64,15 @@ def latest_patches(limit: int = 10) -> list[dict[str, Any]]:
             "link": p.get("officialLink") or p.get("alternateLink") or "",
         }
         for p in items[:limit]
+        if isinstance(p, dict)
     ]
 
 
 def heroes() -> list[dict[str, Any]]:
+    items = _items(_get("/api/heroes"))
     return [
         {"name": h.get("name"), "role": h.get("role"), "type": h.get("type"),
          "universe": h.get("universe")}
-        for h in _get("/api/heroes")
+        for h in items
+        if isinstance(h, dict)
     ]

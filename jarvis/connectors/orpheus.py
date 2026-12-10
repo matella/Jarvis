@@ -28,7 +28,13 @@ def _get(path: str, *, timeout: float = 6.0) -> Any:
         raise ValueError("orpheus_api_url not configured")
     if not allowed(_host()):
         raise ValueError(f"egress to {_host()} not allowlisted")
-    return json.loads(guarded_request(f"{_base()}{path}", timeout=timeout).read())
+    resp = guarded_request(f"{_base()}{path}", timeout=timeout)
+    try:
+        return json.loads(resp.read())
+    finally:
+        close = getattr(resp, "close", None)
+        if callable(close):
+            close()
 
 
 def reachable() -> bool:

@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import json
 import urllib.parse
-import urllib.request
 from typing import Any
 
 from jarvis.config import get_settings
+from jarvis.security.egress import guarded_request
 from jarvis.security.sanitize import sanitize
 from jarvis.security.secrets import get_provider
 from jarvis.tools.contract import Rollback, Tool
@@ -37,11 +37,10 @@ def _api(method: str, path: str, body: dict | None = None) -> Any:
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(  # noqa: S310 — operator-configured internal service + API key
-        base + path, data=data, headers=headers, method=method,
-    )
-    resp = urllib.request.urlopen(req, timeout=15)  # noqa: S310
-    raw = resp.read()
+    with guarded_request(
+        base + path, data=data, headers=headers, method=method, timeout=15.0,
+    ) as resp:
+        raw = resp.read()
     return json.loads(raw) if raw else {}
 
 

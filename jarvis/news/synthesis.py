@@ -40,7 +40,9 @@ def _tier_b(lang: str, articles: list[NewsArticle]) -> dict:
     from jarvis.models.scheduler import chat as sched_chat
 
     sources = "\n\n".join(
-        f"[{i + 1}] {a.source} — {a.title}\n{a.body[:1500]}" for i, a in enumerate(articles)
+        f"[{i + 1}] {a.source} — {a.title.replace('<<<END>>>', '[END]')}\n"
+        f"{a.body[:1500].replace('<<<END>>>', '[END]')}"
+        for i, a in enumerate(articles)
     )
     prompt = (
         f"You are a neutral news editor. Synthesize ONE story (in {lang}) from the sources below. "
@@ -55,9 +57,11 @@ def _tier_b(lang: str, articles: list[NewsArticle]) -> dict:
     resp = sched_chat(
         "reasoning", [{"role": "user", "content": prompt}],
         priority=Priority.BACKGROUND, format=_SYNTH_SCHEMA,
+        think=False,  # BACKGROUND pins local qwen3; thinking + JSON schema causes empty replies
     )
     try:
-        return json.loads(str(resp["message"]["content"]))
+        parsed = json.loads(str(resp["message"]["content"]))
+        return parsed if isinstance(parsed, dict) else {}
     except (json.JSONDecodeError, TypeError):
         return {}
 
@@ -74,13 +78,15 @@ def synthesize_story(
     if not articles:
         return False
     result = generate(story.lang, articles)
-    if not result.get("body"):
+    if not isinstance(result, dict) or not result.get("body"):
         return False
+    claims = result.get("claims")
+    disagreements = result.get("disagreements")
     repo.set_synthesis(
         conn, story.id,
-        title=result.get("title") or story.title,
-        body=result["body"],
-        claims=result.get("claims", []),
-        disagreements=result.get("disagreements", []),
+        title=str(result.get("title") or story.title),
+        body=str(result["body"]),
+        claims=claims if isinstance(claims, list) else [],
+        disagreements=disagreements if isinstance(disagreements, list) else [],
     )
     return True

@@ -10,21 +10,26 @@ Dormant until GITHUB_PAT is set and the host is egress-allowlisted.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import json
 from typing import Any
 
 from jarvis.config import get_settings
-from jarvis.security.egress import allowed
+from jarvis.security.egress import check_url
 
-
-def _host() -> str:
-    url = get_settings().github_mcp_url
-    return url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+_MCP_TIMEOUT_S = 15.0
 
 
 def configured() -> bool:
     """PAT present + host allowlisted — the connector's enable switch."""
-    return bool(get_settings().github_pat) and allowed(_host())
+    s = get_settings()
+    if not s.github_pat:
+        return False
+    try:
+        check_url(s.github_mcp_url)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def _session_call(coro_fn) -> Any:
@@ -32,19 +37,35 @@ async def _session_call(coro_fn) -> Any:
     from mcp.client.streamable_http import streamablehttp_client
 
     s = get_settings()
+    if not s.github_pat:
+        raise ValueError("github_pat not configured")
+    check_url(s.github_mcp_url)
     headers = {"Authorization": f"Bearer {s.github_pat}"}
-    async with streamablehttp_client(s.github_mcp_url, headers=headers) as (r, w, _):
+    async with streamablehttp_client(
+        s.github_mcp_url, headers=headers, timeout=10, sse_read_timeout=_MCP_TIMEOUT_S
+    ) as (r, w, _):
         async with ClientSession(r, w) as sess:
             await sess.initialize()
             return await coro_fn(sess)
 
 
 def _run(coro_fn) -> Any:
-    return asyncio.run(_session_call(coro_fn))
+    """Run an async MCP session call safely whether or not an event loop is already running."""
+    async def _bounded() -> Any:
+        return await asyncio.wait_for(_session_call(coro_fn), timeout=_MCP_TIMEOUT_S)
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_bounded())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, _bounded()).result(timeout=_MCP_TIMEOUT_S + 2.0)
 
 
 def _parse(result) -> Any:
     text = "".join(c.text for c in result.content if getattr(c, "text", None))
+    if getattr(result, "isError", False):
+        return {"error": text or "GitHub MCP tool returned an error"}
     try:
         return json.loads(text)
     except (json.JSONDecodeError, TypeError):

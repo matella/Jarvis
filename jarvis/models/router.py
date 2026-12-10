@@ -51,11 +51,18 @@ def _event(event_type: str, model: str, correlation_id: str, **payload: object) 
     )
 
 
+def _norm_tag(model: str) -> str:
+    """Ollama `/api/ps` reports `name:latest` even when config omits `:latest` — normalize both."""
+    return model if ":" in model else f"{model}:latest"
+
+
 def _swap_to(model: str, role: str, correlation_id: str) -> set[str]:
-    """Unload any other resident model so `model` is the sole occupant. Returns prior set."""
-    before = set(oclient.ps())
-    for other in before:
-        if other != model:
+    """Unload any other resident model so `model` is the sole occupant. Returns normalized set."""
+    target = _norm_tag(model)
+    before_raw = set(oclient.ps())
+    before = {_norm_tag(m) for m in before_raw}
+    for other in before_raw:
+        if _norm_tag(other) != target:
             oclient.unload(other)
             _emit(_event("model.unloaded", other, correlation_id, role=role))
     return before
@@ -98,7 +105,7 @@ def chat(
             format=format, **extra,
         )
         duration_ms = round((time.monotonic() - start) * 1000, 1)
-        if model not in before:
+        if _norm_tag(model) not in before:
             _emit(_event("model.loaded", model, correlation_id, role=role))
         _emit(
             _event(
@@ -126,7 +133,7 @@ def embed_many(
         start = time.monotonic()
         vectors = [oclient.embeddings(model, t) for t in texts]
         duration_ms = round((time.monotonic() - start) * 1000, 1)
-        if model not in before:
+        if _norm_tag(model) not in before:
             _emit(_event("model.loaded", model, correlation_id, role=role))
         _emit(
             _event(
@@ -154,7 +161,7 @@ def embed(text: str, *, role: str = "embedding", correlation_id: str | None = No
         start = time.monotonic()
         vector = oclient.embeddings(model, text)
         duration_ms = round((time.monotonic() - start) * 1000, 1)
-        if model not in before:
+        if _norm_tag(model) not in before:
             _emit(_event("model.loaded", model, correlation_id, role=role))
         _emit(
             _event(

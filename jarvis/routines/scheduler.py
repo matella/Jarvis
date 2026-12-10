@@ -92,14 +92,19 @@ def _news_brief_text(conn: psycopg.Connection) -> str:
                                  limit=get_settings().news_top_n)
     if not top:
         return "Pas encore d'actus agrégées sur les dernières 24h."
+    summaries = repo.story_summaries(conn, [s.id for s in top])
     lines = ["📰 L'édition du soir :"]
     for story in top:
-        try:
-            synthesis.synthesize_story(conn, story)
-        except Exception:  # noqa: BLE001 — one failed synthesis must not sink the briefing
-            pass
+        # Don't re-synthesize already-synthesized or single-source stories: set_synthesis() clears
+        # title_fr/body_fr, which would wipe the French translation right before formatting.
+        if not story.synthesized_body and story.source_count > 1:
+            try:
+                synthesis.synthesize_story(conn, story)
+            except Exception:  # noqa: BLE001 — one failed synthesis must not sink the briefing
+                pass
         fresh = repo.get_story(conn, story.id) or story
-        body = (fresh.synthesized_body or "").strip()[:240]
+        raw_body = fresh.body_fr or fresh.synthesized_body or summaries.get(fresh.id, "")
+        body = raw_body.strip()[:240]
         title = fresh.title_fr or fresh.title
         lines.append(f"\n• {title} ({fresh.origin_count} sources)"
                      + (f"\n  {body}" if body else ""))

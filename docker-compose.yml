@@ -203,10 +203,13 @@ services:
       OLLAMA_HOST: host.docker.internal
       OLLAMA_PORT: "11434"
       MODEL_REASONING: ${MODEL_REASONING:-qwen3:1.7b}
+      SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
+      EGRESS_ALLOWLIST: ${EGRESS_ALLOWLIST:-searxng}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "8094:8094"   # 8093 is ntfy on the box
+      # Default to loopback; set MCP_BIND to the box's Tailscale IP in .env to expose over VPN.
+      - "${MCP_BIND:-127.0.0.1}:${MCP_PORT:-8094}:${MCP_PORT:-8094}"   # 8093 is ntfy on the box
     depends_on:
       postgres:
         condition: service_healthy

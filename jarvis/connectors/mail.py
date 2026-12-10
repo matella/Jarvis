@@ -109,11 +109,15 @@ def _poll_account(acct: MailAccount, *, max_messages: int) -> int:
     """Fetch one account's unseen messages, emit sanitized events. Returns count emitted."""
     import imaplib
 
+    from jarvis.security.egress import EgressBlocked, allowed
+
+    if not allowed(acct.imap_host):
+        raise EgressBlocked(f"IMAP host {acct.imap_host!r} is not allowlisted")
     provider = get_provider()
     user = provider.required(acct.user_secret)
     password = provider.required(acct.pass_secret)
     emitted = 0
-    with imaplib.IMAP4_SSL(acct.imap_host, acct.imap_port) as imap:
+    with imaplib.IMAP4_SSL(acct.imap_host, acct.imap_port, timeout=30) as imap:
         imap.login(user, password)
         imap.select("INBOX")
         _typ, data = imap.search(None, "UNSEEN")

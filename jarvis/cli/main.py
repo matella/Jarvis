@@ -273,20 +273,29 @@ def summarize(
 
 @app.command()
 def gpu(
-    free: bool = typer.Option(False, "--free", help="evict every resident model now (keep_alive=0)"),
+    free: bool = typer.Option(
+        False, "--free", help="evict every resident model now (keep_alive=0)"
+    ),
 ) -> None:
-    """GPU/VRAM occupancy: every model Ollama holds resident, its VRAM, processor and idle countdown.
+    """GPU/VRAM occupancy: resident Ollama models, VRAM, processor and idle countdown.
     `--free` evicts them all (reversible — they reload on next request)."""
     from jarvis.models import gpu as gpu_mod
 
-    if not gpu_mod.reachable():
-        console.print("[red]Ollama runtime unreachable[/red] — cannot read GPU occupancy")
-        raise typer.Exit(1)
     if free:
-        freed = gpu_mod.free()
+        try:
+            freed = gpu_mod.free()
+        except Exception:  # noqa: BLE001
+            console.print("[red]Ollama runtime unreachable[/red] — cannot free GPU")
+            raise typer.Exit(1) from None
         console.print(f"evicted: {', '.join(freed) if freed else '(nothing was resident)'}")
         return
-    st = gpu_mod.gpu_status()
+    st = gpu_mod.status_or_none()
+    if st is None:
+        console.print("[red]Ollama runtime unreachable[/red] — cannot read GPU occupancy")
+        raise typer.Exit(1)
+    if st["model_count"] == 0:
+        console.print("[dim]GPU idle — no model resident.[/dim]")
+        return
     table = Table(title=f"resident models — {st['vram_held_gib']} GiB VRAM held")
     for col in ("model", "VRAM (GiB)", "size (GiB)", "processor", "idle evict in"):
         table.add_column(col)
@@ -297,22 +306,18 @@ def gpu(
             "—" if exp is None else (f"{exp}s" if exp < 120 else f"{exp // 60}m"),
         )
     console.print(table)
-    if st["model_count"] == 0:
-        console.print("[dim]GPU idle — no model resident.[/dim]")
 
 
 @app.command()
 def models() -> None:
-    """Show configured model roles and what's currently loaded in VRAM."""
-    from jarvis.models import client
+    """Show configured model roles (including live overrides) and what's loaded in VRAM."""
+    from jarvis.models import client, router
 
-    settings = get_settings()
     roles = Table(title="model roles")
     roles.add_column("role")
     roles.add_column("ollama tag")
-    roles.add_row("reasoning", settings.model_reasoning)
-    roles.add_row("coder", settings.model_coder)
-    roles.add_row("embedding", settings.model_embedding)
+    for role in ("reasoning", "coder", "embedding"):
+        roles.add_row(role, router.model_for_role(role))
     console.print(roles)
     try:
         running = client.ps()
