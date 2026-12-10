@@ -12,9 +12,9 @@ import ast
 import json
 import re
 
-_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\n(.*?)```", re.DOTALL)
+_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n(.*?)```", re.DOTALL)
 _PY_LANGS = {"py", "python", "python3"}
-_JSON_LANGS = {"json", "json5", "jsonc"}
+_JSON_LANGS = {"json"}
 
 
 def extract_code_blocks(text: str) -> list[tuple[str, str]]:

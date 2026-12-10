@@ -18,6 +18,7 @@ from typing import Any
 import psycopg
 from pydantic import BaseModel, Field, ValidationError
 
+import jarvis.connectors  # noqa: F401 — register connector act-Tools before routing
 import jarvis.modules.builtin_tools  # noqa: F401 — register personal-OS module tools before routing
 from jarvis import capabilities, ids
 from jarvis.config import get_settings
@@ -102,7 +103,7 @@ class _Decision(BaseModel):
 def capability_summary() -> str:
     """Self-describing capability registry — answers "what can you do?" and bounds the model."""
     lines = ["You can route a request to exactly one of these capabilities (Intent types):"]
-    for name in valid_intent_types() - set(ADVISORY_TYPES):
+    for name in sorted(valid_intent_types() - set(ADVISORY_TYPES)):
         tool = get_tool(name)
         if tool is None:
             continue
@@ -367,48 +368,71 @@ def _salvage_message(raw: str) -> str:
 
 
 def respond(
-    conn: psycopg.Connection, session: Session, utterance: str, *, store: Any = None
+    conn: psycopg.Connection, session: Session, utterance: str, *, store: Any = None,
+    read_only: bool = False,
 ) -> TurnResult:
-    """Process one user turn end-to-end: persist, reason/route, maybe propose, emit, return."""
-    add_message(conn, session.conversation_id, role="user", content=utterance)
+    """Process one user turn end-to-end: persist, reason/route, maybe propose, emit, return.
+    `read_only=True` (used by MCP `jarvis_ask`) disables all mutating paths (facts, reminders,
+    intent proposals/confirmations, GPU eviction) while keeping grounded Q&A intact."""
+    if not read_only:
+        add_message(conn, session.conversation_id, role="user", content=utterance)
 
     # Deterministic fast-paths (shared with the eval via fastpath_route) short-circuit the weak
     # multi-route classifier for the unambiguous cases. A pending proposal + a yes/no still wins.
     route = fastpath_route(utterance)
-    if session.pending_intent_id and _is_affirmative(utterance):
+    if not read_only and session.pending_intent_id and _is_affirmative(utterance):
         result = _confirm(conn, session)
-    elif session.pending_intent_id and _is_negative(utterance):
-        result = _cancel(session)
+    elif not read_only and session.pending_intent_id and _is_negative(utterance):
+        result = _cancel(conn, session)
     elif route == "reminder":
-        result = _capture_reminder(conn, session, utterance, store=store)
+        if read_only:
+            result = TurnResult(
+                route=TurnRoute.answer,
+                message="Reminders can't be created in read-only mode — use the Jarvis console.",
+            )
+        else:
+            result = _capture_reminder(conn, session, utterance, store=store)
     elif route == "remember":
-        result = _capture_fact(conn, session, utterance, store=store)
+        if read_only:
+            result = TurnResult(
+                route=TurnRoute.answer,
+                message="Facts can't be modified in read-only mode — use the Jarvis console.",
+            )
+        else:
+            result = _capture_fact(conn, session, utterance, store=store)
     elif route == "restart":
-        result = _propose_restart(conn, session, utterance)
+        if read_only:
+            result = TurnResult(
+                route=TurnRoute.answer,
+                message="Infrastructure actions are disabled in read-only mode — use the console.",
+            )
+        else:
+            result = _propose_restart(conn, session, utterance)
     elif route == "math":
-        result = _compute_answer(conn, session, utterance, store=store)
+        result = _compute_answer(conn, session, utterance, store=store, read_only=read_only)
     elif route == "weather":
         result = _present_weather(conn, session, utterance, store=store)
     elif route.startswith("present"):
         # 'show my X' or a mail question — search/fetch the named source (mail searches the inbox
         # rather than falling through to the facts-only recall path).
-        result = _present_data(conn, session, utterance, store=store)
+        result = _present_data(conn, session, utterance, store=store, read_only=read_only)
     else:
-        result = _reason(conn, session, utterance, store=store)
+        result = _reason(conn, session, utterance, store=store, read_only=read_only)
 
-    add_message(
-        conn, session.conversation_id, role="assistant", content=result.message,
-        artifacts={"route": result.route.value, "intent_id": result.intent_id},
-    )
-    emit_event(
-        Event(
-            type="conversation.message", severity=Severity.info, source="conversation",
-            entity_ref=f"conversation:{session.conversation_id}", occurred_at=utcnow(),
-            payload={"actor": session.actor, "route": result.route.value,
-                     "intent_id": result.intent_id},
-            correlation_id=ids.new_id(ids.CORRELATION),
+    if not read_only:
+        add_message(
+            conn, session.conversation_id, role="assistant", content=result.message,
+            artifacts={"route": result.route.value, "intent_id": result.intent_id},
         )
-    )
+        emit_event(
+            Event(
+                type="conversation.message", severity=Severity.info, source="conversation",
+                entity_ref=f"conversation:{session.conversation_id}", occurred_at=utcnow(),
+                payload={"actor": session.actor, "route": result.route.value,
+                         "intent_id": result.intent_id},
+                correlation_id=ids.new_id(ids.CORRELATION),
+            )
+        )
     return result
 
 
@@ -421,7 +445,8 @@ def _not_connected(label: str, remedy: str) -> TurnResult:
 
 
 def _compute_answer(
-    conn: psycopg.Connection, session: Session, utterance: str, *, store: Any
+    conn: psycopg.Connection, session: Session, utterance: str, *, store: Any,
+    read_only: bool = False,
 ) -> TurnResult:
     """Exact deterministic arithmetic (#21) — no inference. Falls back to reasoning if the
     expression can't be safely evaluated (e.g. division by zero)."""
@@ -429,7 +454,7 @@ def _compute_answer(
 
     result = compute(utterance)
     if result is None:
-        return _reason(conn, session, utterance, store=store)
+        return _reason(conn, session, utterance, store=store, read_only=read_only)
     return TurnResult(route=TurnRoute.answer, message=f"= {result}")
 
 
@@ -437,10 +462,22 @@ def _looks_like_show(text: str) -> bool:
     return bool(re.search(r"\b(show|list|display|visuali[sz]e)\b", text, re.I))
 
 
+_OPEN_NEG_RE = re.compile(r"\b(don'?t|do not|never|ne\s+pas|n'ouvre)\b", re.I)
+_OPEN_Q_RE = re.compile(r"^\s*(when|why|how|what|did|was|were|is|are|quand|pourquoi|comment)\b",
+                        re.I)
+
+
 def _looks_like_open(text: str) -> bool:
     """Verbe d'ouverture EXPLICITE → l'action desktop s'exécute (ouverture auto côté client). Un
     simple 'show/montre' fournit le lien sans l'ouvrir automatiquement."""
-    return bool(re.search(r"\b(open|launch|go to|ouvre|ouvrir|lance|lancer|va sur)\b", text, re.I))
+    if _OPEN_NEG_RE.search(text) or _OPEN_Q_RE.search(text):
+        return False
+    return bool(
+        re.search(
+            r"\b(open|launch|go to|ouvre(?:-moi)?|ouvrir|lance(?:-moi)?|lancer|vas?\s+sur)\b",
+            text, re.I,
+        )
+    )
 
 
 def _link(title: str, app: str, path: str, utterance: str) -> Artifact:
@@ -531,7 +568,7 @@ def _present_mail(
 # + dispatch label), so the two can never drift apart (the class of bug behind the mail regression).
 _PRESENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (key, re.compile(pat, re.I)) for key, pat in (
-        ("hots", r"\b(hots|heroes of the storm|patch notes|overlay)\b"),
+        ("hots", r"\b(hots|heroes of the storm|storm[- ]?codex|patch notes|overlay)\b"),
         ("orpheus", r"\borpheus\b"),
         ("news", r"\b(world news|the news|headlines)\b"),
         ("tasks", r"\btask"),
@@ -601,31 +638,89 @@ def _present_hots(utterance: str) -> TurnResult:
     """Present Heroes of the Storm data: the OVERLAY app's recent matches when asked about
     matches/games/overlay, else the patch-notes app's latest patches (default) or hero roster.
     Accurate 'not reachable'/'no data yet' messaging — never a confabulated denial."""
-    if re.search(r"\b(overlay|match|game|replay)", utterance, re.I):
+    wants_matches = bool(re.search(r"\b(overlay|match|game|replay)", utterance, re.I))
+    wants_heroes = bool(re.search(r"\bhero", utterance, re.I))
+    wants_open = _looks_like_open(utterance)
+
+    if wants_matches:
         from jarvis.connectors import hots_overlay
+        matches_link = _link("storm-codex · Matches", "storm-codex", "/matches", utterance)
         if not hots_overlay.reachable():
+            if wants_open:
+                return TurnResult(
+                    route=TurnRoute.answer,
+                    message="Opening Storm Codex matches.",
+                    artifacts=[matches_link],
+                )
             return _not_connected("HotS Overlay", capabilities.remedy("hots overlay"))
-        matches = hots_overlay.recent_matches(10)
+        try:
+            matches = hots_overlay.recent_matches(10)
+        except Exception:  # noqa: BLE001 — degrade gracefully on transient blip
+            return TurnResult(
+                route=TurnRoute.answer,
+                message="HotS Overlay is temporarily unavailable — try again in a moment.",
+                artifacts=[matches_link] if wants_open else [],
+            )
         if not matches:
             return TurnResult(
                 route=TurnRoute.answer,
                 message="No HotS matches recorded yet — run the replay uploader on your gaming PC.",
+                artifacts=[matches_link] if wants_open else [],
             )
-        return TurnResult(route=TurnRoute.answer, message="Your recent HotS matches:",
-                          artifacts=[auto_artifact("HotS Matches", matches),
-                                     _link("storm-codex · Matches", "storm-codex", "/matches", utterance)])
+        return TurnResult(
+            route=TurnRoute.answer,
+            message="Your recent HotS matches:",
+            artifacts=[auto_artifact("HotS Matches", matches), matches_link],
+        )
 
     from jarvis.connectors import hots
 
+    if wants_heroes:
+        heroes_link = _link("storm-codex · Heroes", "storm-codex", "/heroes", utterance)
+        if not hots.reachable():
+            if wants_open:
+                return TurnResult(
+                    route=TurnRoute.answer,
+                    message="Opening Storm Codex heroes.",
+                    artifacts=[heroes_link],
+                )
+            return _not_connected("Heroes of the Storm", capabilities.remedy("heroes of the storm"))
+        try:
+            roster = hots.heroes()
+        except Exception:  # noqa: BLE001
+            return TurnResult(
+                route=TurnRoute.answer,
+                message="HotS API is temporarily unavailable — try again in a moment.",
+                artifacts=[heroes_link],
+            )
+        return TurnResult(
+            route=TurnRoute.answer,
+            message="Here's the HotS hero roster:",
+            artifacts=[auto_artifact("HotS Heroes", roster), heroes_link],
+        )
+
+    patches_link = _link("storm-codex · Patch notes", "storm-codex", "/patches", utterance)
     if not hots.reachable():
+        if wants_open:
+            return TurnResult(
+                route=TurnRoute.answer,
+                message="Opening Storm Codex.",
+                artifacts=[_link("storm-codex", "storm-codex", "/", utterance)],
+            )
         return _not_connected("Heroes of the Storm", capabilities.remedy("heroes of the storm"))
-    if re.search(r"\bhero", utterance, re.I):
-        return TurnResult(route=TurnRoute.answer, message="Here's the HotS hero roster:",
-                          artifacts=[auto_artifact("HotS Heroes", hots.heroes()),
-                                     _link("storm-codex · Heroes", "storm-codex", "/heroes", utterance)])
-    return TurnResult(route=TurnRoute.answer, message="Here are the latest HotS patches:",
-                      artifacts=[auto_artifact("HotS Patches", hots.latest_patches(10)),
-                                 _link("storm-codex · Patch notes", "storm-codex", "/patches", utterance)])
+    try:
+        patches = hots.latest_patches(10)
+    except Exception:  # noqa: BLE001
+        return TurnResult(
+            route=TurnRoute.answer,
+            message="HotS API is temporarily unavailable — try again in a moment.",
+            artifacts=[patches_link],
+        )
+    return TurnResult(
+        route=TurnRoute.answer,
+        message="Here are the latest HotS patches:",
+        artifacts=[auto_artifact("HotS Patches", patches), patches_link],
+    )
 
 
 def _present_news(conn: psycopg.Connection, utterance: str) -> TurnResult:
@@ -649,8 +744,16 @@ def _present_news(conn: psycopg.Connection, utterance: str) -> TurnResult:
             route=TurnRoute.answer,
             message="No news pooled yet — the scraper hasn't run, or it's still warming up.",
         )
-    data = [{"story": s.title or "(developing)", "lang": s.lang, "sources": s.origin_count,
-             "summary": (s.synthesized_body or "")[:200]} for s in stories]
+    summaries = r.story_summaries(conn, [s.id for s in stories]) if conn is not None else {}
+    data = [
+        {
+            "story": s.title_fr or s.title or "(developing)",
+            "lang": s.lang,
+            "sources": s.origin_count,
+            "summary": (s.body_fr or s.synthesized_body or summaries.get(s.id, ""))[:200],
+        }
+        for s in stories
+    ]
     return TurnResult(route=TurnRoute.answer, message="Here's the news:",
                       artifacts=[auto_artifact(title, data)])
 
@@ -668,10 +771,19 @@ def _present_orpheus(utterance: str) -> TurnResult:
             message="Orpheus is running, but Spotify isn't connected yet — add your Spotify "
                     "credentials (SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_SECRET) to enable playback.",
         )
-    if re.search(r"\bsession", utterance, re.I):
-        return TurnResult(route=TurnRoute.answer, message="Orpheus session:",
-                          artifacts=[auto_artifact("Orpheus — Session", orpheus.active_session())])
-    np = orpheus.now_playing()
+    try:
+        if re.search(r"\bsession", utterance, re.I):
+            return TurnResult(
+                route=TurnRoute.answer,
+                message="Orpheus session:",
+                artifacts=[auto_artifact("Orpheus — Session", orpheus.active_session())],
+            )
+        np = orpheus.now_playing()
+    except Exception:  # noqa: BLE001
+        return TurnResult(
+            route=TurnRoute.answer,
+            message="Orpheus is temporarily unavailable — try again in a moment.",
+        )
     if not np.get("current") or not np.get("isPlaying"):
         return TurnResult(route=TurnRoute.answer,
                           message="Orpheus isn't playing anything right now.")
@@ -679,28 +791,77 @@ def _present_orpheus(utterance: str) -> TurnResult:
                       artifacts=[auto_artifact("Orpheus — Now Playing", np)])
 
 
-def _present_gpu(utterance: str) -> TurnResult:
+_GPU_FREE_Q_RE = re.compile(
+    r"^\s*(what|when|why|how|does|do|is|are|will|can|could|quand|pourquoi|comment|est-ce)\b|\?\s*$",
+    re.I,
+)
+_GPU_FREE_CMD_RE = re.compile(
+    r"\b(unload|evict)\b|\bfree\s+(up\s+)?(the\s+|my\s+)?(gpu|vram)\b"
+    r"|\brelease\s+(the\s+)?(gpu|vram)\b",
+    re.I,
+)
+
+
+def _wants_gpu_free(utterance: str) -> bool:
+    """Imperative GPU eviction only — never fire on questions ('when does ollama release vram?')."""
+    if _GPU_FREE_Q_RE.search(utterance):
+        return False
+    return bool(_GPU_FREE_CMD_RE.search(utterance))
+
+
+def _present_gpu(
+    utterance: str, *, conn: psycopg.Connection | None = None, read_only: bool = False
+) -> TurnResult:
     """Present GPU/VRAM occupancy: which models Ollama holds resident, their VRAM, and how long
     until keep-alive evicts them. Answers 'is anything idle being held in VRAM?' — the operator's
     swap-awareness question — from the model runtime itself (no nvidia-smi needed)."""
     from jarvis.models import gpu
 
-    if not gpu.reachable():
-        return _not_connected("the GPU runtime (Ollama)",
-                              "Ollama isn't answering — check it's running on the host.")
-    # Explicit "free/unload the GPU" command → evict resident models now (reversible: they reload on
-    # next use). "is the gpu free?" is a status question — hence the imperative-only match below.
-    if re.search(r"\b(unload|evict|release)\b|\bfree (up|the|my)\b", utterance, re.I):
-        freed = gpu.free()
+    # Explicit imperative "free/unload the GPU" → evict resident models now (reversible).
+    if _wants_gpu_free(utterance):
+        if read_only:
+            return TurnResult(
+                route=TurnRoute.answer,
+                message="Evicting GPU models is disabled in read-only mode — use the console.",
+            )
+        if conn is not None:
+            try:
+                from jarvis.core.modes import Mode, get_mode
+                if get_mode(conn) is Mode.maintenance:
+                    return TurnResult(
+                        route=TurnRoute.answer,
+                        message="Blocked: Jarvis is in maintenance mode.",
+                    )
+            except Exception:  # noqa: BLE001 — unit tests may pass a fake conn
+                pass
+        if not gpu.reachable():
+            return _not_connected("the GPU runtime (Ollama)",
+                                  "Ollama isn't answering — check it's running on the host.")
+        try:
+            freed = gpu.free()
+        except Exception:  # noqa: BLE001
+            return _not_connected("the GPU runtime (Ollama)",
+                                  "Ollama isn't answering — check it's running on the host.")
         if not freed:
             return TurnResult(route=TurnRoute.answer,
                               message="Nothing to free — no model is resident in VRAM right now.")
+        emit_event(Event(
+            type="gpu.freed", severity=Severity.info, source="conversation",
+            entity_ref="gpu:ollama", occurred_at=utcnow(),
+            payload={"freed": freed}, correlation_id=ids.new_id(ids.CORRELATION),
+        ))
         return TurnResult(
             route=TurnRoute.answer,
             message=f"Freed the GPU — unloaded {', '.join(freed)}. The VRAM releases in a moment; "
                     "the model reloads automatically the next time it's needed.",
         )
-    st = gpu.gpu_status()
+    if not gpu.reachable():
+        return _not_connected("the GPU runtime (Ollama)",
+                              "Ollama isn't answering — check it's running on the host.")
+    st = gpu.status_or_none()
+    if st is None:
+        return _not_connected("the GPU runtime (Ollama)",
+                              "Ollama isn't answering — check it's running on the host.")
     models = st["resident"]
     if not models:
         return TurnResult(
@@ -727,11 +888,36 @@ def _present_gpu(utterance: str) -> TurnResult:
                       artifacts=[auto_artifact("GPU — VRAM occupancy", rows)])
 
 
-_RESTART_RE = re.compile(r"\b(restart|reboot|red[ée]marre[rz]?|relance[rz]?)\b", re.I)
+_RESTART_CMD_RE = re.compile(
+    r"^\s*(?:(?:please|plz|s'il te pla[iî]t|stp|peux-tu|can you|could you)\s+)?"
+    r"(restart|reboot|red[ée]marre[rz]?|relance[rz]?)\b",
+    re.I,
+)
+_RESTART_QUESTION_RE = re.compile(
+    r"^\s*(?:can you restart a\b|how\b|why\b|when\b|what\b|did\b|is\b|are\b|do\b|does\b|"
+    r"peux-tu red[ée]marrer un\b|comment\b|pourquoi\b|quand\b)|\?\s*$"
+    r"|\b(restart policy|restart loop|by yourself)\b",
+    re.I,
+)
 
 
 def _looks_like_restart(text: str) -> bool:
-    return bool(_RESTART_RE.search(text))
+    """Imperative container-restart request only — never hijack questions ('why did nginx restart?',
+    'can you restart a container right now by yourself?', 'how do I restart docker?')."""
+    if _RESTART_QUESTION_RE.search(text):
+        return False
+    return bool(_RESTART_CMD_RE.search(text))
+
+
+def _save_context_safe(
+    conn: psycopg.Connection, *, context_ref: str, prompt: str, model: str, params: dict[str, Any]
+) -> None:
+    """Persist context_ref per Hard Rule #5 (best-effort so unit tests with fake conns stay ok)."""
+    try:
+        from jarvis.core.context_store import save_context
+        save_context(conn, context_ref=context_ref, prompt=prompt, model=model, params=params)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _propose_restart(conn: psycopg.Connection, session: Session, utterance: str) -> TurnResult:
@@ -740,9 +926,12 @@ def _propose_restart(conn: psycopg.Connection, session: Session, utterance: str)
     Zero inference — the stereotyped ask doesn't need a model (and the small router was unreliable
     here: it would claim the restart was done instead of proposing)."""
     rows = conn.execute("SELECT entity FROM state WHERE kind = 'container'").fetchall()
-    known = {r["entity"].removeprefix("container:") for r in rows}
-    tokens = re.findall(r"[a-z0-9][a-z0-9._-]+", utterance.lower())
-    matches = sorted({t for t in tokens if t in known})
+    known_by_lower = {
+        r["entity"].removeprefix("container:").lower(): r["entity"].removeprefix("container:")
+        for r in rows
+    }
+    tokens = re.findall(r"[a-z0-9][a-z0-9._-]*", utterance.lower())
+    matches = sorted({known_by_lower[t] for t in tokens if t in known_by_lower})
     fr = bool(re.search(r"red[ée]marre|relance|conteneur", utterance, re.I))
     if not matches:
         msg = ("Quel conteneur veux-tu redémarrer ? Je n'ai pas reconnu de nom valide."
@@ -754,6 +943,11 @@ def _propose_restart(conn: psycopg.Connection, session: Session, utterance: str)
                if fr else f"Several possible targets: {opts} — which one?")
         return TurnResult(route=TurnRoute.answer, message=msg)
     name = matches[0]
+    ctx_ref = ids.new_id(ids.CONTEXT)
+    _save_context_safe(
+        conn, context_ref=ctx_ref, prompt=f"deterministic-restart: {utterance}",
+        model="deterministic", params={"fastpath": "restart", "container": name},
+    )
     intent = Intent(
         type="docker.restart_container",
         target={"container": name},
@@ -762,7 +956,7 @@ def _propose_restart(conn: psycopg.Connection, session: Session, utterance: str)
             confidence=0.97, risk=Risk.medium, reversible=True,
         ),
         requested_by=f"user:{session.actor}",
-        context_ref="ctx:deterministic-restart",
+        context_ref=ctx_ref,
         requires_approval=True,
         correlation_id=ids.new_id(ids.CORRELATION),
     )
@@ -781,10 +975,11 @@ def _present_pihole(utterance: str) -> TurnResult:
     """Present Pi-hole DNS/ad-blocking stats (today's queries, blocked %, clients)."""
     from jarvis.connectors import pihole
 
-    if not pihole.reachable():
-        return _not_connected("Pi-hole", capabilities.remedy("pi-hole"))
+    # Single authenticated session on the happy path; only probe reachable() if summary is empty.
     s = pihole.summary()
     if not s:
+        if not pihole.reachable():
+            return _not_connected("Pi-hole", capabilities.remedy("pi-hole"))
         return TurnResult(route=TurnRoute.answer,
                           message="Pi-hole is temporarily unavailable — try again in a moment.")
     msg = (f"Pi-hole has handled {s['queries_today']} DNS queries today and blocked "
@@ -859,11 +1054,12 @@ def _present_github(utterance: str) -> TurnResult:
 
 
 def _present_data(
-    conn: psycopg.Connection, session: Session, utterance: str, *, store: Any
+    conn: psycopg.Connection, session: Session, utterance: str, *, store: Any,
+    read_only: bool = False, _from_reason: bool = False,
 ) -> TurnResult:
     """Generic 'show me my <X>' → fetch X's data → a universal artifact the app renders as cards.
-    Known modules get clean projections; unknown shapes still render via the auto renderer. Falls
-    back to normal reasoning when the request names nothing presentable."""
+    Known modules get clean projections; unknown shapes still render via the auto renderer. Never
+    recurses back into `_reason()` when called from `_reason()` or when a known table is empty."""
     target = _present_target(utterance)
     if target == "mail":
         return _present_mail(conn, session, utterance, store=store)
@@ -874,7 +1070,7 @@ def _present_data(
     if target == "news":
         return _present_news(conn, utterance)
     if target == "gpu":
-        return _present_gpu(utterance)
+        return _present_gpu(utterance, conn=conn, read_only=read_only)
     if target == "pihole":
         return _present_pihole(utterance)
     if target == "arr":
@@ -938,10 +1134,23 @@ def _present_data(
         try:
             from jarvis.connectors.qbittorrent import fetch_snapshot
             title, data = "Torrents", fetch_snapshot()  # raw shape → universal renderer handles it
-        except Exception:  # noqa: BLE001 — connector off/unreachable → fall back
-            data = None
+        except Exception:  # noqa: BLE001 — connector off/unreachable
+            return TurnResult(
+                route=TurnRoute.answer,
+                message="Torrents (qBittorrent) isn't reachable right now.",
+            )
+    if title is not None and not data:
+        return TurnResult(
+            route=TurnRoute.answer,
+            message=f"You don't have any {title.lower()} yet.",
+        )
     if not data:
-        return _reason(conn, session, utterance, store=store)
+        if _from_reason:
+            return TurnResult(
+                route=TurnRoute.answer,
+                message="I couldn't find matching data to display for that request.",
+            )
+        return _reason(conn, session, utterance, store=store, read_only=read_only)
     return TurnResult(route=TurnRoute.answer, message=f"Here's your {title.lower()}:",
                       artifacts=[auto_artifact(title, data)])
 
@@ -994,7 +1203,8 @@ def _present_weather(
 
 
 def _reason(
-    conn: psycopg.Connection, session: Session, utterance: str, *, store: Any
+    conn: psycopg.Connection, session: Session, utterance: str, *, store: Any,
+    read_only: bool = False,
 ) -> TurnResult:
     # Answer cache (#22): a repeated self-contained coding question short-circuits the WHOLE
     # pipeline — no routing inference, no specialist call, no sandbox. Only coding answers are ever
@@ -1018,6 +1228,11 @@ def _reason(
     # Remember route: store a durable fact (a memory write — safe, no infra gate). Needs both
     # key and value; otherwise fall through to a normal answer.
     if decision.route == "remember" and decision.fact_key and decision.fact_value:
+        if read_only:
+            return TurnResult(
+                route=TurnRoute.answer,
+                message="Facts can't be modified in read-only mode — use the Jarvis console.",
+            )
         return _remember(conn, decision.fact_key, decision.fact_value)
 
     # Presenter routes (the smart path, for what the deterministic fast-paths in respond() missed —
@@ -1025,7 +1240,9 @@ def _reason(
     if decision.route == "weather":
         return _present_weather(conn, session, utterance, store=store, location=decision.location)
     if decision.route == "present":
-        return _present_data(conn, session, utterance, store=store)
+        return _present_data(
+            conn, session, utterance, store=store, read_only=read_only, _from_reason=True
+        )
 
     # Only honor a search route when a backend exists AND the question isn't personal — the
     # operator's own info comes from facts, never a web search. Otherwise fall through to answer.
@@ -1036,6 +1253,14 @@ def _reason(
         return _search_answer(decision.query or utterance)
 
     if decision.route == "propose" and decision.intent_type in valid_intent_types():
+        if read_only:
+            return TurnResult(
+                route=TurnRoute.answer,
+                message=decision.message or (
+                    f"I would propose `{decision.intent_type}`, but actions are disabled "
+                    "in read-only mode — ask from the Jarvis console."
+                ),
+            )
         floor = get_settings().abstain_confidence_floor
         if should_abstain(decision.confidence, floor=floor):
             # Not enough signal to act — say so instead of proposing a low-confidence action.
@@ -1047,6 +1272,11 @@ def _reason(
                     "I'd want more signal first — ask me to investigate, or confirm the target."
                 ),
             )
+        _save_context_safe(
+            conn, context_ref=ctx.context_ref, prompt=prompt,
+            model=get_settings().model_reasoning,
+            params={"format": "decision_schema"},
+        )
         intent = _make_intent(decision, ctx.context_ref, session.actor)
         insert_intent(conn, intent)
         session.pending_intent_id = intent.intent_id
@@ -1148,9 +1378,9 @@ def _code_answer(ctx_prompt: str, memory: str, utterance: str, *, facts: str = "
                 "illustrative and isn't meant to run standalone."
             )
             message = _ask_coder(retry)
-    # Cache the vetted answer (no-op for context-dependent / short questions) so an identical
-    # repeat skips the coder + verification entirely.
-    answer_cache.put(utterance, message)
+    # Cache the vetted answer only if it has no remaining syntax errors (and isn't empty).
+    if not syntax_issues(message):
+        answer_cache.put(utterance, message)
     return TurnResult(route=TurnRoute.answer, message=message)
 
 
@@ -1285,11 +1515,16 @@ def _make_intent(decision: _Decision, context_ref: str, actor: str) -> Intent:
 
 def _confirm(conn: psycopg.Connection, session: Session) -> TurnResult:
     from jarvis.audit.log import record
+    from jarvis.core.modes import Mode, get_mode
     from jarvis.intents import service
 
     intent_id = session.pending_intent_id
     session.pending_intent_id = None
+    if not intent_id:
+        return TurnResult(route=TurnRoute.confirm, message="Nothing pending to confirm.")
     try:
+        if get_mode(conn) is Mode.maintenance:
+            raise service.ModeBlocked("execution blocked: mode=maintenance")
         service.approve(conn, intent_id)
         record(conn, actor=f"user:{session.actor}", action="intent.approve", target=intent_id)
         execution = service.execute(conn, intent_id)
@@ -1308,10 +1543,22 @@ def _confirm(conn: psycopg.Connection, session: Session) -> TurnResult:
             route=TurnRoute.confirm,
             message=f"Approved, but execution still gated: {exc}", intent_id=intent_id,
         )
+    except (service.IntentNotFound, service.InvalidStateTransition) as exc:
+        return TurnResult(
+            route=TurnRoute.confirm,
+            message=f"Could not execute `{intent_id}`: {exc}", intent_id=intent_id,
+        )
 
 
-def _cancel(session: Session) -> TurnResult:
+def _cancel(conn: psycopg.Connection, session: Session) -> TurnResult:
+    from jarvis.intents import service
+
     intent_id = session.pending_intent_id
     session.pending_intent_id = None
+    if intent_id:
+        try:
+            service.cancel(conn, intent_id)
+        except Exception:  # noqa: BLE001 — already closed/missing or fake conn in tests
+            pass
     return TurnResult(route=TurnRoute.cancel, message="Cancelled — nothing was run.",
                       intent_id=intent_id)

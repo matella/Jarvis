@@ -13,9 +13,11 @@ sandbox for verifying code the operator asked about, fully separate from the det
 from __future__ import annotations
 
 import subprocess
+import uuid
 from dataclasses import dataclass
 
 from jarvis.agents.code_validation import extract_code_blocks
+from jarvis.core.remote import docker_cmd
 
 _PY_LANGS = {"py", "python", "python3"}
 _TRACEBACK_MARKER = "Traceback (most recent call last)"
@@ -46,14 +48,20 @@ def runnable_python(blocks: list[tuple[str, str]]) -> str | None:
     return max(candidates, key=len)
 
 
-def _docker_cmd(image: str, mem: str) -> list[str]:
+def _docker_cmd(
+    image: str, mem: str, *, name: str = "", context: str = ""
+) -> list[str]:
     # Maximum cage: no network, read-only rootfs, all caps dropped, non-root, no privilege
-    # escalation, small writable tmpfs for /tmp, capped memory + pids. Code arrives on stdin.
-    return [
-        "docker", "run", "--rm", "-i",
+    # escalation, non-exec writable tmpfs for /tmp, capped memory + pids. Code arrives on stdin.
+    args = [
+        "run", "--rm", "-i", "--init", "--pull", "never",
+    ]
+    if name:
+        args.extend(["--name", name])
+    args.extend([
         "--network", "none",
         "--read-only",
-        "--tmpfs", "/tmp:size=16m,exec",
+        "--tmpfs", "/tmp:size=16m,noexec,nosuid,nodev",
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
         "--user", "65534:65534",
@@ -61,7 +69,19 @@ def _docker_cmd(image: str, mem: str) -> list[str]:
         "--pids-limit", "128",
         "--cpus", "1",
         image, "python", "-",
-    ]
+    ])
+    return docker_cmd(context, *args)
+
+
+def _cleanup_container(name: str, context: str) -> None:
+    """Kill and remove a timed-out sandbox container so infinite loops can't leak CPU/RAM."""
+    try:
+        subprocess.run(
+            docker_cmd(context, "rm", "-f", name),
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception:  # noqa: BLE001 — best-effort cleanup
+        pass
 
 
 def run_python(code: str) -> RunResult:
@@ -72,17 +92,21 @@ def run_python(code: str) -> RunResult:
     s = get_settings()
     if not s.code_exec_enabled:
         return RunResult(ran=False)
-    cmd = _docker_cmd(s.code_exec_image, s.code_exec_memory)
+    name = f"jarvis-sb-{uuid.uuid4().hex[:12]}"
+    cmd = _docker_cmd(s.code_exec_image, s.code_exec_memory, name=name, context=s.docker_context)
     try:
         proc = subprocess.run(
             cmd, input=code, capture_output=True, text=True,
             timeout=s.code_exec_timeout_s,
         )
     except subprocess.TimeoutExpired:
+        _cleanup_container(name, s.docker_context)
         return RunResult(ran=True, exit_code=124, timed_out=True,
                          stderr="(execution timed out)")
     except (FileNotFoundError, OSError):
         return RunResult(ran=False)  # docker not installed / not runnable here
+    if proc.returncode == 125:
+        return RunResult(ran=False)  # docker daemon/image error — not the user's code
     return RunResult(ran=True, exit_code=proc.returncode,
                      stdout=proc.stdout, stderr=proc.stderr)
 
@@ -90,15 +114,20 @@ def run_python(code: str) -> RunResult:
 def failure_feedback(result: RunResult) -> str | None:
     """A short failure description to feed back to the coder, or None if the run looks fine.
 
-    Only a genuine error counts (a Python traceback, or a timeout) — a clean exit is a pass, and a
-    skipped run (ran=False) yields no feedback so illustrative snippets aren't punished."""
+    Only a genuine error counts (a Python traceback, OOM kill, non-zero error stderr, or a timeout)
+    — a clean exit is a pass, and a skipped run (ran=False) yields no feedback."""
     if not result.ran:
         return None
     if result.timed_out:
         return "The code did not finish within the time limit (possible infinite loop or blocking)."
+    if result.exit_code == 137:
+        return "The code was killed for exceeding the sandbox memory limit (OOM)."
     if _TRACEBACK_MARKER in result.stderr:
         tail = result.stderr.strip().splitlines()[-12:]
         return "When run, the code raised:\n" + "\n".join(tail)
+    if result.exit_code != 0 and result.stderr.strip():
+        tail = result.stderr.strip().splitlines()[-12:]
+        return "When run, the code failed:\n" + "\n".join(tail)
     return None
 
 

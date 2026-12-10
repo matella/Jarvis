@@ -11,11 +11,13 @@ stale-fact risk: live data and operator facts never flow through this path.
 from __future__ import annotations
 
 import re
+import threading
 import time
 from collections import OrderedDict
 
 _TTL_SECONDS = 6 * 3600
 _MAX_ENTRIES = 256
+_lock = threading.Lock()
 _cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
 # Back-references mean the answer depends on prior turns → not safely reusable by text alone.
@@ -44,27 +46,31 @@ def get(utterance: str) -> str | None:
     if not cacheable(utterance):
         return None
     key = _norm(utterance)
-    entry = _cache.get(key)
-    if entry is None:
-        return None
-    ts, message = entry
-    if _now() - ts > _TTL_SECONDS:
-        del _cache[key]
-        return None
-    _cache.move_to_end(key)
-    return message
+    with _lock:
+        entry = _cache.get(key)
+        if entry is None:
+            return None
+        ts, message = entry
+        if _now() - ts > _TTL_SECONDS:
+            del _cache[key]
+            return None
+        _cache.move_to_end(key)
+        return message
 
 
 def put(utterance: str, message: str) -> None:
-    """Store a vetted answer (no-op for non-cacheable questions or empty answers)."""
-    if not cacheable(utterance) or not message:
+    """Store a vetted answer (no-op for non-cacheable questions or empty/non-answers)."""
+    clean = (message or "").strip()
+    if not cacheable(utterance) or not clean or clean == "(no response)":
         return
     key = _norm(utterance)
-    _cache[key] = (_now(), message)
-    _cache.move_to_end(key)
-    while len(_cache) > _MAX_ENTRIES:
-        _cache.popitem(last=False)
+    with _lock:
+        _cache[key] = (_now(), message)
+        _cache.move_to_end(key)
+        while len(_cache) > _MAX_ENTRIES:
+            _cache.popitem(last=False)
 
 
 def clear() -> None:
-    _cache.clear()
+    with _lock:
+        _cache.clear()

@@ -28,6 +28,12 @@ _FUNCS = {
 }
 _CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
 
+_MAX_EXPR_LEN = 200
+_MAX_AST_DEPTH = 32
+_MAX_POW_EXP = 1000
+_MAX_POW_BASE_FOR_LARGE_EXP = 1_000_000_000
+_MAX_FACTORIAL = 170
+
 # A query is "math" only if, after stripping polite lead-ins, it's essentially an expression.
 _LEAD_RE = re.compile(
     r"^(?:what(?:'s| is)|whats|calculate|compute|evaluate|how much is|what does|tell me)\b"
@@ -35,35 +41,68 @@ _LEAD_RE = re.compile(
 )
 _EXPR_CHARS_RE = re.compile(r"^[\d\s+\-*/%^().,]+(?:=\s*)?\??$")
 _PERCENT_OF_RE = re.compile(r"^\s*([\d.]+)\s*%\s*of\s*([\d.]+)\s*\??$", re.I)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\??$")
 
 
 class _UnsafeExpression(Exception):
     """The expression used a construct outside the whitelist."""
 
 
-def _eval(node: ast.AST) -> float:
+def _safe_pow(left: int | float, right: int | float) -> int | float:
+    if abs(right) > _MAX_POW_EXP:
+        raise _UnsafeExpression("exponent too large")
+    if abs(left) > _MAX_POW_BASE_FOR_LARGE_EXP and abs(right) > 10:
+        raise _UnsafeExpression("power magnitude too large")
+    if abs(left) > 1 and abs(right) > 200 and math.log10(abs(left)) * abs(right) > 300:
+        raise _UnsafeExpression("power result too large")
+    return left ** right
+
+
+def _safe_factorial(n: int | float) -> int:
+    if isinstance(n, bool) or (isinstance(n, float) and not n.is_integer()):
+        raise _UnsafeExpression("factorial requires an integer")
+    ni = int(n)
+    if ni < 0 or ni > _MAX_FACTORIAL:
+        raise _UnsafeExpression("factorial out of safe range")
+    return math.factorial(ni)
+
+
+def _eval(node: ast.AST, depth: int = 0) -> int | float:
+    if depth > _MAX_AST_DEPTH:
+        raise _UnsafeExpression("expression too deeply nested")
     if isinstance(node, ast.Expression):
-        return _eval(node.body)
+        return _eval(node.body, depth + 1)
     if isinstance(node, ast.Constant):
         if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
             return node.value
         raise _UnsafeExpression("non-numeric constant")
     if isinstance(node, ast.BinOp) and type(node.op) in _BINOPS:
-        return _BINOPS[type(node.op)](_eval(node.left), _eval(node.right))
+        left = _eval(node.left, depth + 1)
+        right = _eval(node.right, depth + 1)
+        if isinstance(node.op, ast.Pow):
+            return _safe_pow(left, right)
+        return _BINOPS[type(node.op)](left, right)
     if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARYOPS:
-        return _UNARYOPS[type(node.op)](_eval(node.operand))
+        return _UNARYOPS[type(node.op)](_eval(node.operand, depth + 1))
     if isinstance(node, ast.Name) and node.id in _CONSTS:
         return _CONSTS[node.id]
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FUNCS:
         if node.keywords:
             raise _UnsafeExpression("keyword args not allowed")
-        return _FUNCS[node.func.id](*[_eval(a) for a in node.args])
+        args = [_eval(a, depth + 1) for a in node.args]
+        if node.func.id == "factorial":
+            if len(args) != 1:
+                raise _UnsafeExpression("factorial takes 1 argument")
+            return _safe_factorial(args[0])
+        return _FUNCS[node.func.id](*args)
     raise _UnsafeExpression(f"disallowed node {type(node).__name__}")
 
 
-def evaluate(expr: str) -> float:
+def evaluate(expr: str) -> int | float:
     """Safely evaluate an arithmetic expression. Raises on unsafe/invalid input."""
     expr = expr.strip().rstrip("=?").strip().replace("^", "**")
+    if len(expr) > _MAX_EXPR_LEN:
+        raise _UnsafeExpression("expression too long")
     tree = ast.parse(expr, mode="eval")
     return _eval(tree)
 
@@ -71,6 +110,8 @@ def evaluate(expr: str) -> float:
 def _extract_expression(text: str) -> str | None:
     """Pull a pure-arithmetic expression from the utterance, or None if it isn't one."""
     stripped = _LEAD_RE.sub("", text.strip()).strip()
+    if len(stripped) > _MAX_EXPR_LEN or _ISO_DATE_RE.match(stripped):
+        return None
     pct = _PERCENT_OF_RE.match(stripped)
     if pct:
         return f"{pct.group(1)}/100*{pct.group(2)}"
@@ -85,8 +126,10 @@ def looks_like_math(text: str) -> bool:
     return _extract_expression(text) is not None
 
 
-def _format(value: float) -> str:
-    if isinstance(value, float) and value.is_integer():
+def _format(value: int | float) -> str:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
         return str(int(value))
     return f"{value:.6g}"
 
