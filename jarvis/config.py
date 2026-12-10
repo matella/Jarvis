@@ -157,7 +157,7 @@ class Settings(BaseSettings):
     # a short French notification ("Défaite sur Silver City — Muradin 2/18/1"). Identifies "you"
     # by in-game name; empty → generic match-result brief.
     hots_brief_enabled: bool = False
-    hots_player_name: str = ""  # nom(s) en jeu de l'opérateur, séparés par des virgules (multi-comptes)
+    hots_player_name: str = ""  # in-game name(s), comma-separated (multi-account)
     hots_brief_group: str = "hots_brief"
     # Connectors batch (read-only): Pi-hole v6, Sonarr/Radarr, Actual Budget, GitHub (hosted MCP).
     pihole_url: str = "http://host.docker.internal:8080"
@@ -180,9 +180,12 @@ class Settings(BaseSettings):
     news_process_interval_s: int = 60     # drain the enrichment backlog this often
     news_synthesize_interval_s: int = 120  # tier-B synthesis of multi-source stories
     news_default_lang: str = "fr"          # paper's default display language (translate into it)
+    news_timezone: str = "Europe/Brussels"  # calendar-day boundary for archived editions
     operator_lang: str = "fr"              # operator's language — briefs/pushes written in it
     reconcile_interval_s: int = 300        # heal state-projection drift vs `docker ps -a`
+    mcp_host: str = "0.0.0.0"              # container listen addr (host bind controlled by compose)
     mcp_port: int = 8094                   # Jarvis-as-MCP-server (read-only tools, Tailscale reach)
+    mcp_token: str = ""                    # optional bearer token for MCP clients (empty = open)
     news_translate_interval_s: int = 90    # translate non-default-language stories into it
     # Publish the finished stories into the standalone world-news DB (so the site is independent of
     # Jarvis). Empty → publishing off. e.g. postgresql://worldnews:worldnews@host.docker.internal:5433/worldnews
@@ -219,36 +222,16 @@ class Settings(BaseSettings):
     embedding_cache_size: int = 2048
 
     # Governance polish (backlog) — freeze windows (autonomous actions denied) + approval nudges.
-    freeze_windows: list[str] = []  # e.g. ["09:00-17:00"] (UTC); autonomous actions denied within
+    freeze_windows: Annotated[list[str], NoDecode] = []  # e.g. ["09:00-17:00"] (UTC)
     nudge_pending_threshold: int = 5
 
     # Plugin SDK (backlog) — register external capability-scoped HTTP tools from YAML manifests.
     plugins_dir: str = ""  # local dir of *.yaml plugin manifests; empty = none
 
-    @field_validator("freeze_windows", mode="before")
-    @classmethod
-    def _split_freeze_csv(cls, v: object) -> object:
-        if isinstance(v, str):
-            s = v.strip()
-            if not s or s.startswith("["):
-                return [] if not s else v
-            return [x.strip() for x in s.split(",") if x.strip()]
-        return v
-
     # Knowledge-base ingest (backlog) — index runbooks/notes/wiki (prose) into memory (kind="kb").
-    kb_paths: list[str] = []  # remote dirs/files (over remote_ssh)
+    kb_paths: Annotated[list[str], NoDecode] = []  # remote dirs/files (over remote_ssh)
     kb_chunk_lines: int = 40
     kb_max_file_bytes: int = 200_000
-
-    @field_validator("kb_paths", mode="before")
-    @classmethod
-    def _split_kb_csv(cls, v: object) -> object:
-        if isinstance(v, str):
-            s = v.strip()
-            if not s or s.startswith("["):
-                return [] if not s else v
-            return [x.strip() for x in s.split(",") if x.strip()]
-        return v
 
     # Statistical anomaly detection (backlog) — flag a metric unusual *for itself* (z-score).
     anomaly_z_threshold: float = 3.5
@@ -259,25 +242,13 @@ class Settings(BaseSettings):
 
     # Observability ingest (cross-cutting C) — Prometheus scrape + Loki log-spike detection.
     # Hosts must be egress-allowlisted. Enable workers via OBSERVABILITY_ENABLED=prometheus,loki.
-    observability_enabled: list[str] = []
+    observability_enabled: Annotated[list[str], NoDecode] = []
     prometheus_url: str = ""  # e.g. http://prometheus.lan:9090
-    prometheus_queries: list[str] = []  # PromQL instant queries to sample into `metrics`
+    prometheus_queries: Annotated[list[str], NoDecode] = []  # PromQL instant queries
     loki_url: str = ""  # e.g. http://loki.lan:3100
-    loki_queries: list[str] = []  # LogQL count queries; a spike → a log.spike event
+    loki_queries: Annotated[list[str], NoDecode] = []  # LogQL count queries; spike → log.spike
     loki_spike_threshold: int = 50
     observability_interval_s: int = 60
-
-    @field_validator(
-        "observability_enabled", "prometheus_queries", "loki_queries", mode="before"
-    )
-    @classmethod
-    def _split_obs_csv(cls, v: object) -> object:
-        if isinstance(v, str):
-            s = v.strip()
-            if not s or s.startswith("["):
-                return [] if not s else v
-            return [x.strip() for x in s.split(",") if x.strip()]
-        return v
 
     # Security primitives (5.5c) — egress allowlist for connectors/search/capture (default-deny).
     # Accepts a JSON list or a comma-separated string in env. Bare hosts; matched incl. subdomains.
@@ -346,8 +317,9 @@ class Settings(BaseSettings):
     code_repo_allowlist: Annotated[list[str], NoDecode] = []
 
     @field_validator(
-        "connectors_enabled", "feed_urls", "ha_watch_entities", "calendar_ics_urls",
-        "gateway_cors_origins", "code_repo_allowlist", mode="before"
+        "freeze_windows", "kb_paths", "observability_enabled", "prometheus_queries",
+        "loki_queries", "connectors_enabled", "feed_urls", "ha_watch_entities",
+        "calendar_ics_urls", "gateway_cors_origins", "code_repo_allowlist", mode="before"
     )
     @classmethod
     def _split_list_csv(cls, v: object) -> object:

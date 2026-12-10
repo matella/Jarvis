@@ -22,12 +22,28 @@ def _apply(state: dict[str, dict[str, Any]], row: dict) -> None:
     etype = row["type"]
     if not entity or not etype.startswith("container."):
         return
+    if etype in ("container.vanished", "container.destroyed"):
+        state.pop(entity, None)
+        return
+    payload = row.get("payload") or {}
+    if etype == "container.observed":
+        cur = state.setdefault(entity, {"status": None, "attrs": {}})
+        cur["status"] = str(payload.get("status") or "unknown")
+        cur["attrs"]["last_action"] = etype
+        cur["attrs"]["last_severity"] = row.get("severity")
+        return
     status = status_for_type(etype)
     signal = signal_attr_for_type(etype)
+    if etype == "container.health_changed":
+        cur = state.setdefault(entity, {"status": None, "attrs": {}})
+        cur["attrs"]["last_action"] = etype
+        cur["attrs"]["last_severity"] = row.get("severity")
+        if payload.get("health") is not None:
+            cur["attrs"]["health"] = payload["health"]
+        return
     if status is None and signal is None:
         return
     cur = state.setdefault(entity, {"status": None, "attrs": {}})
-    payload = row.get("payload") or {}
     cur["attrs"]["last_action"] = etype
     cur["attrs"]["last_severity"] = row.get("severity")
     if status is not None:
@@ -60,6 +76,14 @@ def diff(conn: psycopg.Connection, t1: datetime, t2: datetime) -> dict[str, Any]
     removed = sorted(set(a) - set(b))
     changed: dict[str, dict[str, Any]] = {}
     for entity in set(a) & set(b):
+        diffs: dict[str, Any] = {}
         if a[entity].get("status") != b[entity].get("status"):
-            changed[entity] = {"status": [a[entity].get("status"), b[entity].get("status")]}
+            diffs["status"] = [a[entity].get("status"), b[entity].get("status")]
+        a_attrs = a[entity].get("attrs") or {}
+        b_attrs = b[entity].get("attrs") or {}
+        for attr in ("health", "cpu_status", "mem_status", "image"):
+            if a_attrs.get(attr) != b_attrs.get(attr):
+                diffs[attr] = [a_attrs.get(attr), b_attrs.get(attr)]
+        if diffs:
+            changed[entity] = diffs
     return {"added": added, "removed": removed, "changed": changed}

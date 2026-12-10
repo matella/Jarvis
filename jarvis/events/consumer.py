@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
 import time
 from dataclasses import dataclass
 
@@ -49,7 +50,7 @@ def default_config() -> ConsumerConfig:
 
 
 def _classify(exc: Exception) -> str:
-    if isinstance(exc, (ValidationError, ValueError)):
+    if isinstance(exc, (ValidationError, ValueError, KeyError)):
         return "validation_failure"
     return "unknown"
 
@@ -73,8 +74,8 @@ def process_new(r: redis.Redis, conn: psycopg.Connection, cfg: ConsumerConfig) -
                 _handle(conn, fields)
                 r.xack(cfg.stream, cfg.group, msg_id)
                 processed += 1
-            except Exception:
-                pass  # stays pending; process_pending owns retry/DLQ
+            except Exception as exc:  # noqa: BLE001 — stays pending; process_pending owns retry/DLQ
+                print(f"[consumer] handle failed for {msg_id}: {exc!r}", flush=True)
     return processed
 
 
@@ -122,8 +123,8 @@ def process_pending(
                     _handle(conn, fields)
                     r.xack(cfg.stream, cfg.group, claimed_id)
                     retried += 1
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[consumer] retry failed for {claimed_id}: {exc!r}", flush=True)
     return {"retried": retried, "dead": dead}
 
 
@@ -148,15 +149,20 @@ def run_once(
         return run_batch(r, owned, cfg)
 
 
-def run_forever(cfg: ConsumerConfig | None = None) -> None:
+def run_forever(
+    cfg: ConsumerConfig | None = None, *, stop: threading.Event | None = None
+) -> None:
     cfg = cfg or default_config()
     r = get_redis()
     ensure_group(r, cfg.stream, cfg.group)
     with db.connect(autocommit=True) as conn:
-        while True:
+        while not (stop and stop.is_set()):
             result = run_batch(r, conn, cfg)
             if not any(result.values()):
-                time.sleep(0.5)
+                if stop:
+                    stop.wait(0.5)
+                else:
+                    time.sleep(0.5)
             elif result["processed"] or result["dead"]:
                 print(
                     f"processed={result['processed']} retried={result['retried']} "

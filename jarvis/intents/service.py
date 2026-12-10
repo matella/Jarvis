@@ -23,12 +23,16 @@ from jarvis.intents.models import (
     Intent,
     IntentStatus,
 )
-from jarvis.intents.repository import get_intent, insert_execution
+from jarvis.intents.repository import get_executions_for_intent, get_intent, insert_execution
 from jarvis.tools.registry import get_tool
 
 
 class IntentNotFound(Exception):
     pass
+
+
+class InvalidStateTransition(Exception):
+    """Raised when an intent transition (approve/reject/cancel/execute) is invalid for its state."""
 
 
 class ApprovalRequired(Exception):
@@ -37,6 +41,14 @@ class ApprovalRequired(Exception):
 
 class ModeBlocked(Exception):
     """Raised when the current mode (maintenance) forbids execution entirely."""
+
+
+_TERMINAL_OR_ACTIVE = {
+    IntentStatus.rejected,
+    IntentStatus.cancelled,
+    IntentStatus.executed,
+    IntentStatus.executing,
+}
 
 
 def _set_status(conn: psycopg.Connection, intent_id: str, status: IntentStatus) -> None:
@@ -54,19 +66,42 @@ def _require(conn: psycopg.Connection, intent_id: str) -> Intent:
 
 def approve(conn: psycopg.Connection, intent_id: str) -> Intent:
     intent = _require(conn, intent_id)
+    if intent.status is not IntentStatus.proposed:
+        raise InvalidStateTransition(
+            f"cannot approve intent {intent_id} from status={intent.status.value}"
+        )
     _set_status(conn, intent_id, IntentStatus.approved)
     emit_event(_intent_event("intent.approved", intent))
     return _require(conn, intent_id)
 
 
 def reject(conn: psycopg.Connection, intent_id: str) -> Intent:
-    _require(conn, intent_id)
+    intent = _require(conn, intent_id)
+    if intent.status not in (IntentStatus.proposed, IntentStatus.approved):
+        raise InvalidStateTransition(
+            f"cannot reject intent {intent_id} from status={intent.status.value}"
+        )
     _set_status(conn, intent_id, IntentStatus.rejected)
+    return _require(conn, intent_id)
+
+
+def cancel(conn: psycopg.Connection, intent_id: str) -> Intent:
+    """Cancel a pending proposal so it leaves the approvals queue cleanly."""
+    intent = _require(conn, intent_id)
+    if intent.status not in (IntentStatus.proposed, IntentStatus.approved):
+        raise InvalidStateTransition(
+            f"cannot cancel intent {intent_id} from status={intent.status.value}"
+        )
+    _set_status(conn, intent_id, IntentStatus.cancelled)
     return _require(conn, intent_id)
 
 
 def execute(conn: psycopg.Connection, intent_id: str) -> Execution:
     intent = _require(conn, intent_id)
+    if intent.status in _TERMINAL_OR_ACTIVE:
+        raise InvalidStateTransition(
+            f"cannot execute intent {intent_id} from status={intent.status.value}"
+        )
     mode = get_mode(conn)
     decision = decide(mode, intent)
 
@@ -105,8 +140,13 @@ def execute(conn: psycopg.Connection, intent_id: str) -> Execution:
         else:
             outcome, after, error, failure_class = _run_tool(tool, intent, error)
 
+    try:
+        attempt = len(get_executions_for_intent(conn, intent.intent_id)) + 1
+    except Exception:  # noqa: BLE001 — unit tests may pass a stub connection
+        attempt = 1
     execution = Execution(
         intent_id=intent.intent_id,
+        attempt=attempt,
         outcome=outcome,
         before_state=before,
         after_state=after,

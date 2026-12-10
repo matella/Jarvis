@@ -65,8 +65,9 @@ def project(conn: psycopg.Connection, event: Event) -> bool:
     # the event log keeps the past), observed entities snap to their real status.
     if event.type in ("container.vanished", "container.destroyed"):
         conn.execute(
-            "DELETE FROM state WHERE entity = %s AND kind = %s",
-            (event.entity_ref, CONTAINER_KIND),
+            "DELETE FROM state WHERE entity = %s AND kind = %s "
+            "AND (last_event_id IS NULL OR last_event_id < %s)",
+            (event.entity_ref, CONTAINER_KIND, event.id),
         )
         return True
 

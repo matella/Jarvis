@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -39,9 +40,16 @@ class ReactorState:
     cooldown_s: int
     _last: dict[str, float] = field(default_factory=dict)
 
-    def allow(self, entity: str, now: float) -> bool:
+    def cooled_down(self, entity: str, now: float) -> bool:
+        """True if `entity` is outside its cooldown window (does not record a reaction)."""
         last = self._last.get(entity)
-        if last is not None and now - last < self.cooldown_s:
+        return last is None or (now - last) >= self.cooldown_s
+
+    def record(self, entity: str, now: float) -> None:
+        self._last[entity] = now
+
+    def allow(self, entity: str, now: float) -> bool:
+        if not self.cooled_down(entity, now):
             return False
         self._last[entity] = now
         return True
@@ -69,7 +77,8 @@ def process_batch(
                 if (
                     mode is not Mode.maintenance
                     and should_react(event)
-                    and state.allow(event.entity_ref, time.monotonic())
+                    and event.entity_ref is not None
+                    and state.cooled_down(event.entity_ref, time.monotonic())
                 ):
                     from jarvis.core.degrade import defer, reasoning_available
 
@@ -78,10 +87,12 @@ def process_batch(
                     if not reasoning_available():
                         with db.connect(autocommit=True) as conn:
                             defer(conn, "infra_propose", {"entity": event.entity_ref})
+                        state.record(event.entity_ref, time.monotonic())
                         print(f"[reactor] reasoning down — deferred {event.entity_ref}", flush=True)
                         r.xack(stream, group, msg_id)
                         continue
                     intent = propose_intent(event.entity_ref)
+                    state.record(event.entity_ref, time.monotonic())
                     reacted += 1
                     print(
                         f"[reactor] {event.type} {event.entity_ref} → proposed "
@@ -105,13 +116,15 @@ def process_batch(
                                 print(f"[reactor] auto-executed → {ex.outcome.value}", flush=True)
                             except service.ApprovalRequired:
                                 print("[reactor] held for approval (not auto-safe)", flush=True)
+                            except service.ModeBlocked:
+                                print("[reactor] blocked by mode change", flush=True)
             except Exception as exc:  # noqa: BLE001 — one bad reaction must not stall the loop
                 print(f"[reactor] reaction failed: {exc!r}", flush=True)
             r.xack(stream, group, msg_id)
     return reacted
 
 
-def run_reactor(*, once: bool = False) -> None:
+def run_reactor(*, once: bool = False, stop: threading.Event | None = None) -> None:
     s = get_settings()
     if not s.reactor_enabled:
         print("[reactor] disabled (reactor_enabled=false)", flush=True)
@@ -120,11 +133,14 @@ def run_reactor(*, once: bool = False) -> None:
     consumer = f"{socket.gethostname()}-{os.getpid()}"
     ensure_group(r, s.events_stream, s.reactor_group, start_id="$")  # only new events
     state = ReactorState(s.reactor_cooldown_s)
-    while True:
+    while not (stop and stop.is_set()):
         reacted = process_batch(
             r, stream=s.events_stream, group=s.reactor_group, consumer=consumer, state=state
         )
         if once:
             return
         if reacted == 0:
-            time.sleep(0.5)
+            if stop:
+                stop.wait(0.5)
+            else:
+                time.sleep(0.5)

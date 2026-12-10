@@ -63,9 +63,9 @@ _opener = urllib.request.build_opener(_AllowlistRedirectHandler)
 
 
 def guarded_request(url: str, *, timeout: float = 10.0, data: bytes | None = None,
-                    headers: dict[str, str] | None = None):
+                    headers: dict[str, str] | None = None, method: str | None = None):
     """Open `url` only if its host is allowlisted — including across redirects. Connectors/search
     MUST use this, not urlopen."""
     check_url(url)
-    req = urllib.request.Request(url, data=data, headers=headers or {})
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     return _opener.open(req, timeout=timeout)  # noqa: S310 — scheme + host (incl. redirects) checked

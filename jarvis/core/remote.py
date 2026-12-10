@@ -15,5 +15,16 @@ _SSH_OPTS = [
 
 
 def ssh_cmd(target: str, remote_command: str) -> list[str]:
-    """The argv for `ssh <target> <remote_command>` with the container-safe options."""
-    return ["ssh", *_SSH_OPTS, target, remote_command]
+    """The argv for `ssh <target> <remote_command>` with container-safe options and `--` guard."""
+    target = (target or "").strip()
+    if not target or target.startswith("-"):
+        raise ValueError(f"invalid SSH target: {target!r}")
+    return ["ssh", *_SSH_OPTS, "--", target, remote_command]
+
+
+def docker_cmd(context: str, *args: str) -> list[str]:
+    """Build a `docker` argv, omitting `--context` when `context` is empty/whitespace."""
+    ctx = (context or "").strip()
+    if ctx:
+        return ["docker", "--context", ctx, *args]
+    return ["docker", *args]

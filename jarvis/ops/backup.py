@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gzip
 import os
+import shlex
 import subprocess
 
 import psycopg
@@ -29,8 +30,9 @@ def _files_to_prune(names: list[str], keep: int) -> list[str]:
 
 
 def _docker(*args: str) -> list[str]:
-    s = get_settings()
-    return ["docker", "--context", s.docker_context, *args]
+    from jarvis.core.remote import docker_cmd
+
+    return docker_cmd(get_settings().docker_context, *args)
 
 
 def run_backup() -> dict:
@@ -52,7 +54,9 @@ def run_backup() -> dict:
 
         # copy to the remote box too
         from jarvis.core.remote import ssh_cmd
-        remote_cmd = f"mkdir -p {s.backup_remote_dir} && cat > {s.backup_remote_dir}/{name}"
+        qdir = shlex.quote(s.backup_remote_dir)
+        qdest = shlex.quote(f"{s.backup_remote_dir.rstrip('/')}/{name}")
+        remote_cmd = f"mkdir -p {qdir} && cat > {qdest}"
         subprocess.run(
             ssh_cmd(s.remote_ssh, remote_cmd),
             input=blob, capture_output=True, timeout=120, check=True,
@@ -72,9 +76,10 @@ def _prune(s) -> None:
         os.remove(os.path.join(s.backup_offbox_dir, old))
     # remote: keep newest N
     from jarvis.core.remote import ssh_cmd
+    qdir = shlex.quote(s.backup_remote_dir.rstrip("/"))
     subprocess.run(
         ssh_cmd(s.remote_ssh,
-                f"ls -1t {s.backup_remote_dir}/jarvis-*.sql.gz 2>/dev/null | "
+                f"ls -1t {qdir}/jarvis-*.sql.gz 2>/dev/null | "
                 f"tail -n +{s.backup_retention_count + 1} | xargs -r rm -f"),
         capture_output=True, timeout=30,
     )
@@ -110,13 +115,21 @@ def verify_restore(path: str | None = None) -> dict:
                     "-d", _SCRATCH_DB, "-v", "ON_ERROR_STOP=1", "-q"),
             input=sql, capture_output=True, timeout=300, check=True,
         )
-        dsn = (f"postgresql://{s.postgres_user}:{s.postgres_password}"
-               f"@{s.postgres_host}:{s.postgres_port}/{_SCRATCH_DB}")
-        with psycopg.connect(dsn, connect_timeout=5) as conn:
-            events = conn.execute("SELECT count(*) FROM events").fetchone()[0]
-            version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
+        with psycopg.connect(
+            host=s.postgres_host,
+            port=s.postgres_port,
+            user=s.postgres_user,
+            password=s.postgres_password,
+            dbname=_SCRATCH_DB,
+            connect_timeout=5,
+        ) as conn:
+            ev_row = conn.execute("SELECT count(*) FROM events").fetchone()
+            events = ev_row[0] if ev_row else 0
+            ver_row = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+            version = ver_row[0] if ver_row else None
             has_core = all(
-                conn.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{t}",)).fetchone()[0]
+                (conn.execute("SELECT to_regclass(%s) IS NOT NULL", (f"public.{t}",)).fetchone()
+                 or (False,))[0]
                 for t in ("events", "intents", "executions", "state")
             )
         report = {"path": path, "ok": has_core, "events": events, "alembic_version": version}

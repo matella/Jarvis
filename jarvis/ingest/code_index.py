@@ -80,16 +80,20 @@ def _chunk(text: str, chunk_lines: int) -> list[tuple[int, int, str]]:
 
 
 def _list_files(remote_ssh: str, root: str) -> list[str]:
+    from jarvis.core.remote import ssh_cmd
+
     proc = subprocess.run(
-        ["ssh", remote_ssh, f"find {shlex.quote(root)} -type f"],
+        ssh_cmd(remote_ssh, f"find {shlex.quote(root)} -type f"),
         capture_output=True, text=True, timeout=60,
     )
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
 def _read_file(remote_ssh: str, path: str, max_bytes: int) -> str:
+    from jarvis.core.remote import ssh_cmd
+
     proc = subprocess.run(
-        ["ssh", remote_ssh, f"head -c {max_bytes} {shlex.quote(path)}"],
+        ssh_cmd(remote_ssh, f"head -c {max_bytes} {shlex.quote(path)}"),
         capture_output=True, text=True, timeout=30,
     )
     return proc.stdout

@@ -98,17 +98,15 @@ def _validate(plan: Plan) -> None:
 def _toposort(steps: list[PlanStep]) -> list[PlanStep]:
     """Kahn's algorithm — a valid execution order; raises PlanRejected on a cycle."""
     by_id = {s.id: s for s in steps}
-    indeg = {s.id: 0 for s in steps}
-    for s in steps:
-        for _dep in s.depends_on:
-            indeg[s.id] += 1
+    deps_by_id = {s.id: set(s.depends_on) for s in steps}
+    indeg = {s.id: len(deps_by_id[s.id]) for s in steps}
     ready = [sid for sid, d in indeg.items() if d == 0]
     order: list[str] = []
     while ready:
         sid = ready.pop(0)
         order.append(sid)
         for s in steps:
-            if sid in s.depends_on:
+            if sid in deps_by_id[s.id]:
                 indeg[s.id] -= 1
                 if indeg[s.id] == 0:
                     ready.append(s.id)

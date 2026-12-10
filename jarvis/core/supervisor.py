@@ -8,6 +8,7 @@ model calls across threads, and each collector opens its own short-lived DB conn
 
 from __future__ import annotations
 
+import signal
 import threading
 from collections.abc import Callable
 
@@ -58,13 +59,16 @@ def workers(stop: threading.Event) -> list[tuple[str, Callable[[], None]]]:
     s = get_settings()
     workers_list: list[tuple[str, Callable[[], None]]] = [
         ("ingest", run_ingester),
-        ("consume", run_forever),
+        ("consume", lambda: run_forever(stop=stop)),
         ("metrics", run_poller),
         ("predict", run_predictor),
         ("notify", run_notifier),
-        ("reactor", run_reactor),
-        ("snapshot", run_snapshotter),
-        ("selfcheck", run_selfcheck),
+    ]
+    if s.reactor_enabled:
+        workers_list.append(("reactor", lambda: run_reactor(stop=stop)))
+    workers_list.extend([
+        ("snapshot", lambda: run_snapshotter(stop=stop)),
+        ("selfcheck", lambda: run_selfcheck(stop=stop)),
         ("routines", run_routine_scheduler),
         ("verify", run_verifier),
         ("anomaly", run_anomaly),
@@ -76,7 +80,7 @@ def workers(stop: threading.Event) -> list[tuple[str, Callable[[], None]]]:
         # First pass fires at startup — exactly when drift happens (the daemon missed its own
         # recreate events) — then every reconcile_interval_s.
         ("reconcile", lambda: _periodic(reconcile_once, s.reconcile_interval_s, stop)),
-    ]
+    ])
     # News module: hourly scrape + a frequent backlog drainer (enrich at background pace).
     if s.news_enabled:
         from jarvis.news.worker import process_pending, scrape_once
@@ -99,12 +103,12 @@ def workers(stop: threading.Event) -> list[tuple[str, Callable[[], None]]]:
     # Storm Codex match bridge: subscribe to storm-codex's pub/sub channel → spine events.
     if s.storm_codex_matches_enabled:
         from jarvis.ingest.hots_matches import run_hots_match_ingester
-        workers_list.append(("hots_matches", run_hots_match_ingester))
+        workers_list.append(("hots_matches", lambda: run_hots_match_ingester(stop=stop)))
 
     # Post-game brief: spine consumer that notifies a French one-liner per finished match.
     if s.hots_brief_enabled:
         from jarvis.notify.hots_brief import run_hots_brief
-        workers_list.append(("hots_brief", run_hots_brief))
+        workers_list.append(("hots_brief", lambda: run_hots_brief(stop=stop)))
 
     # Connectors (8) run as periodic ingest workers only when enabled in config.
     if "feeds" in s.connectors_enabled:
@@ -154,6 +158,12 @@ def run() -> None:
     from jarvis.ops.health import beat
 
     stop = threading.Event()
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_sig: int, _frame: object) -> None:
+            stop.set()
+
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
     threads: list[tuple[str, threading.Thread]] = []
     for name, fn in workers(stop):
         t = threading.Thread(target=_supervise, args=(name, fn, stop), name=name, daemon=True)
@@ -169,5 +179,9 @@ def run() -> None:
                     beat(name)
             stop.wait(beat_interval)
     except KeyboardInterrupt:
+        pass
+    finally:
         print("\nstopping…", flush=True)
         stop.set()
+        for _name, t in threads:
+            t.join(timeout=3.0)

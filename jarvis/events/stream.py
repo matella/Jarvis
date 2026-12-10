@@ -7,20 +7,48 @@ passable so tests can run against isolated streams.
 
 from __future__ import annotations
 
+import threading
+
 import redis
 
 from jarvis.config import get_settings
 from jarvis.events.models import Event
 
+_REDIS_LOCK = threading.Lock()
+_REDIS_CACHE: dict[tuple[str, int, int], redis.Redis] = {}
+
 
 def get_redis() -> redis.Redis:
+    """Process-wide thread-safe Redis client (reuses its ConnectionPool; avoids FD leaks)."""
     s = get_settings()
-    return redis.Redis(
-        host=s.redis_host,
-        port=s.redis_port,
-        db=s.redis_db,
-        decode_responses=True,
-    )
+    key = (s.redis_host, s.redis_port, s.redis_db)
+    client = _REDIS_CACHE.get(key)
+    if client is not None:
+        return client
+    with _REDIS_LOCK:
+        client = _REDIS_CACHE.get(key)
+        if client is None:
+            client = redis.Redis(
+                host=s.redis_host,
+                port=s.redis_port,
+                db=s.redis_db,
+                decode_responses=True,
+                socket_connect_timeout=5,
+                socket_timeout=15,
+            )
+            _REDIS_CACHE[key] = client
+    return client
+
+
+def reset_redis_cache() -> None:
+    """Clear cached Redis clients (for tests)."""
+    with _REDIS_LOCK:
+        for client in _REDIS_CACHE.values():
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+        _REDIS_CACHE.clear()
 
 
 def ensure_group(r: redis.Redis, stream: str, group: str, start_id: str = "0") -> None:

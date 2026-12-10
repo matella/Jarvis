@@ -20,12 +20,14 @@ _SECRET_LINE = re.compile(
 
 # Standalone PII / high-entropy credential patterns, redacted wherever they appear.
 _EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
-# Phone: optional +country, then 9+ digits with separators. Conservative to avoid eating IDs/ports.
-_PHONE = re.compile(r"(?<![\w.])\+?\d[\d\s().-]{8,}\d(?![\w.])")
-# Bearer/JWT/key-like tokens: long runs of base64-ish chars, or jwt (a.b.c), or sk-/ghp_ style.
+# Phone: optional +country, then 9+ digits with separators; exclude ISO dates (YYYY-MM-DD).
+_PHONE = re.compile(r"(?<![\w.])(?!\d{4}-\d{2}-\d{2}(?![\w.]))\+?\d[\d\s().-]{8,}\d(?![\w.])")
+# Bearer/JWT/key-like tokens: real JWTs (eyJ... header/payload/sig), provider keys (incl. hyphenated
+# modern prefixes like sk-proj- / sk-ant-api03-), or long base64-ish blobs. Avoid matching ordinary
+# 3-part dotted strings (domains like www.bbc.com, semvers like v2.4.0, or abbreviations).
 _TOKEN = re.compile(
-    r"\b(?:[A-Za-z0-9_-]+\.){2}[A-Za-z0-9_-]+\b"  # jwt-ish a.b.c
-    r"|\b(?:sk|pk|ghp|gho|xox[baprs])[-_][A-Za-z0-9]{16,}\b"  # provider key prefixes
+    r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"  # JWT
+    r"|\b(?:sk|pk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{16,}\b"  # provider key prefixes
     r"|\b[A-Za-z0-9+/]{32,}={0,2}\b"  # long base64-ish blob
 )
 
@@ -51,6 +53,13 @@ _FRAME_HEAD = (
 _FRAME_TAIL = "\n----- END UNTRUSTED EXTERNAL CONTENT -----"
 
 
+_FRAME_MARKER_RE = re.compile(
+    r"-{3,}\s*(?:BEGIN|END)\s+UNTRUSTED EXTERNAL CONTENT[^-\n]*-{3,}", re.I
+)
+
+
 def wrap_untrusted(text: str) -> str:
-    """Frame external content as data-not-instructions for a prompt (sanitizes first)."""
-    return f"{_FRAME_HEAD}{sanitize(text)}{_FRAME_TAIL}"
+    """Frame external content as data-not-instructions for a prompt (sanitizes + neutralizes
+    embedded frame markers first so untrusted text cannot break out of the block)."""
+    cleaned = _FRAME_MARKER_RE.sub("[filtered-marker]", sanitize(text))
+    return f"{_FRAME_HEAD}{cleaned}{_FRAME_TAIL}"

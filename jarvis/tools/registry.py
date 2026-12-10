@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 
 from jarvis.config import get_settings
+from jarvis.core.remote import docker_cmd, ssh_cmd
 from jarvis.tools.contract import Rollback, Tool
 
 # Advisory intent types have no executor (recommend / investigate only).
@@ -52,8 +53,8 @@ def _require_container(target: dict[str, Any]) -> str:
 def _restart_inspect(target: dict[str, Any]) -> dict[str, Any]:
     name = _require_container(target)
     proc = subprocess.run(
-        ["docker", "--context", get_settings().docker_context, "inspect",
-         "--format", "{{.State.Status}}", name],
+        docker_cmd(get_settings().docker_context, "inspect",
+                   "--format", "{{.State.Status}}", name),
         capture_output=True, text=True, timeout=10,
     )
     return {"status": proc.stdout.strip() or "unknown"}
@@ -68,7 +69,7 @@ def _restart_preview(target: dict[str, Any]) -> dict[str, Any]:
 def _restart_run(target: dict[str, Any], *, timeout_s: int) -> dict[str, Any]:
     name = _require_container(target)
     subprocess.run(
-        ["docker", "--context", get_settings().docker_context, "restart", "-t", "10", name],
+        docker_cmd(get_settings().docker_context, "restart", "-t", "10", name),
         capture_output=True, text=True, timeout=timeout_s, check=True,
     )
     return {"restarted": name}
@@ -94,7 +95,7 @@ register(
 # --- code.edit_file: capability-scoped file rewrite over SSH --------------------------------
 
 def _validate_path(target: dict[str, Any]) -> str:
-    """Path must be an existing file INSIDE the configured repo root (no escape)."""
+    """Path must be a file strictly INSIDE the configured repo root (no escape)."""
     path = target.get("path")
     if not isinstance(path, str) or not path:
         raise ValueError(f"invalid edit path: {path!r}")
@@ -102,7 +103,7 @@ def _validate_path(target: dict[str, Any]) -> str:
     if ".." in norm.split("/"):
         raise ValueError(f"path escapes via '..': {path!r}")
     root = os.path.normpath(get_settings().code_repo_path)
-    if norm != root and not norm.startswith(root.rstrip("/") + "/"):
+    if norm == root or not norm.startswith(root.rstrip("/") + "/"):
         raise ValueError(f"path outside repo root {root!r}: {norm!r}")
     return norm
 
@@ -121,7 +122,7 @@ def _edit_inspect(target: dict[str, Any]) -> dict[str, Any]:
     path = _validate_path(target)
     settings = get_settings()
     proc = subprocess.run(
-        ["ssh", settings.remote_ssh, f"head -c {settings.code_max_file_bytes} {shlex.quote(path)}"],
+        ssh_cmd(settings.remote_ssh, f"head -c {settings.code_max_file_bytes} {shlex.quote(path)}"),
         capture_output=True, text=True, timeout=15,
     )
     return {"path": path, "current_content": proc.stdout}
@@ -131,11 +132,24 @@ def _edit_run(target: dict[str, Any], *, timeout_s: int) -> dict[str, Any]:
     path = _validate_path(target)
     content = target.get("new_content", "")
     _validate_content(path, content)
+    settings = get_settings()
+    root = os.path.normpath(settings.code_repo_path)
     backup = f"{path}.jarvis.bak"
-    # Back up the original (no-clobber so the first backup is preserved), then overwrite.
-    cmd = f"cp -n {shlex.quote(path)} {shlex.quote(backup)} 2>/dev/null; cat > {shlex.quote(path)}"
+    tmp = f"{path}.jarvis.tmp.$$"
+    qpath, qroot, qbak, qtmp = (
+        shlex.quote(path), shlex.quote(root), shlex.quote(backup), shlex.quote(tmp)
+    )
+    # Reject symlinks, verify resolved realpath stays inside repo root, back up once, write
+    # atomically via temp + mv so a dropped SSH stream never truncates the target file.
+    cmd = (
+        f"test ! -L {qpath} && "
+        f'rroot=$(realpath -m {qroot}) && rpath=$(realpath -m {qpath}) && '
+        f'case "$rpath" in "$rroot"/*) ;; *) echo "outside repo root" >&2; exit 1 ;; esac && '
+        f"(test -e {qbak} || ! test -e {qpath} || cp {qpath} {qbak}) && "
+        f"cat > {qtmp} && mv -f {qtmp} {qpath}"
+    )
     subprocess.run(
-        ["ssh", get_settings().remote_ssh, cmd],
+        ssh_cmd(settings.remote_ssh, cmd),
         input=content, capture_output=True, text=True, timeout=timeout_s, check=True,
     )
     return {"written": path, "backup": backup}

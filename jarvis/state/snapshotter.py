@@ -8,6 +8,7 @@ new events have arrived (meaningful-change + heartbeat backstop, never a naive t
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime
 
@@ -32,22 +33,28 @@ def _last_snapshot_event(conn: psycopg.Connection) -> str | None:
 
 
 def write_snapshot(conn: psycopg.Connection) -> str:
-    rows = conn.execute(
-        "SELECT entity, kind, status, attrs, updated_at, last_event_id FROM state"
-    ).fetchall()
-    state = [
-        {
-            "entity": r["entity"], "kind": r["kind"], "status": r["status"],
-            "attrs": r["attrs"], "updated_at": r["updated_at"].isoformat(),
-            "last_event_id": r["last_event_id"],
-        }
-        for r in rows
-    ]
-    snap_id = ids.new_id(ids.SNAPSHOT)
-    conn.execute(
-        "INSERT INTO snapshots (id, kind, blob, last_event_id) VALUES (%s, 'state', %s, %s)",
-        (snap_id, Json({"state": state}), _max_event_id(conn)),
-    )
+    """Capture `state` and `max(events.id)` from one consistent snapshot so DR rebuild never
+    skips an event projected between the two reads."""
+    with conn.transaction():
+        # REPEATABLE READ guarantees both SELECTs see the exact same MVCC snapshot.
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        rows = conn.execute(
+            "SELECT entity, kind, status, attrs, updated_at, last_event_id FROM state"
+        ).fetchall()
+        max_ev = _max_event_id(conn)
+        state = [
+            {
+                "entity": r["entity"], "kind": r["kind"], "status": r["status"],
+                "attrs": r["attrs"], "updated_at": r["updated_at"].isoformat(),
+                "last_event_id": r["last_event_id"],
+            }
+            for r in rows
+        ]
+        snap_id = ids.new_id(ids.SNAPSHOT)
+        conn.execute(
+            "INSERT INTO snapshots (id, kind, blob, last_event_id) VALUES (%s, 'state', %s, %s)",
+            (snap_id, Json({"state": state}), max_ev),
+        )
     return snap_id
 
 
@@ -77,9 +84,9 @@ def rebuild_state(conn: psycopg.Connection) -> dict:
     return {"restored_rows": len(snap["blob"]["state"]), "replayed_events": len(events)}
 
 
-def run_snapshotter(*, once: bool = False) -> None:
+def run_snapshotter(*, once: bool = False, stop: threading.Event | None = None) -> None:
     interval = get_settings().snapshot_heartbeat_min * 60
-    while True:
+    while not (stop and stop.is_set()):
         with db.connect(autocommit=True) as conn:
             current = _max_event_id(conn)
             if current is not None and current != _last_snapshot_event(conn):
@@ -87,4 +94,7 @@ def run_snapshotter(*, once: bool = False) -> None:
                 print(f"[snapshot] wrote {snap_id} (last_event={current})", flush=True)
         if once:
             return
-        time.sleep(interval)
+        if stop:
+            stop.wait(interval)
+        else:
+            time.sleep(interval)

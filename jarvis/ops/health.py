@@ -78,7 +78,13 @@ def health() -> dict:
     r = get_redis()
     reach = _reachable()
     expected = _expected_workers()
-    alive = sorted(n for n in expected if r.exists(f"jarvis:hb:{n}"))
+    if reach.get("redis"):
+        try:
+            alive = sorted(n for n in expected if r.exists(f"jarvis:hb:{n}"))
+        except Exception:  # noqa: BLE001 — Redis blip between ping and exists
+            alive = []
+    else:
+        alive = []
     missing = sorted(set(expected) - set(alive))
     try:
         dlq = r.xlen(s.dlq_stream)
@@ -99,10 +105,10 @@ def health() -> dict:
     }
 
 
-def run_selfcheck(*, once: bool = False) -> None:
+def run_selfcheck(*, once: bool = False, stop: threading.Event | None = None) -> None:
     interval = get_settings().selfcheck_interval_s
     was_degraded = False
-    while True:
+    while not (stop and stop.is_set()):
         h = health()
         if h["degraded"] and not was_degraded:
             emit_event(_health_event(Severity.warning, h))
@@ -110,17 +116,22 @@ def run_selfcheck(*, once: bool = False) -> None:
         elif not h["degraded"] and was_degraded:
             emit_event(_health_event(Severity.info, h))
             was_degraded = False
-        # Governance nudge: surface piled-up unapproved proposals (best-effort).
+        # Governance nudge + session table housekeeping (best-effort).
         try:
             from jarvis.core.governance import nudge_if_needed
+            from jarvis.gateway.sessions import purge_expired
 
-            with db.connect() as conn:
+            with db.connect(autocommit=True) as conn:
                 nudge_if_needed(conn)
-        except Exception:  # noqa: BLE001 — a nudge must never disrupt self-checks
+                purge_expired(conn)
+        except Exception:  # noqa: BLE001 — housekeeping must never disrupt self-checks
             pass
         if once:
             return
-        time.sleep(interval)
+        if stop:
+            stop.wait(interval)
+        else:
+            time.sleep(interval)
 
 
 def _health_event(severity: Severity, h: dict) -> Event:
