@@ -13,31 +13,38 @@ export function wakeSupported(): boolean {
 
 export async function startWakeListen(sendChunk: (b64: string) => void): Promise<void> {
   if (ctx) return; // already listening
-  stream = await navigator.mediaDevices.getUserMedia({
+  const media = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, noiseSuppression: true, echoCancellation: true },
   });
-  ctx = new AudioContext();
-  const source = ctx.createMediaStreamSource(stream);
-  // 4096 samples per callback; we downsample whatever the context rate is → 16 kHz PCM16.
-  node = ctx.createScriptProcessor(4096, 1, 1);
-  const inRate = ctx.sampleRate;
-  node.onaudioprocess = (e) => {
-    const input = e.inputBuffer.getChannelData(0);
-    const ratio = inRate / 16000;
-    const outLen = Math.floor(input.length / ratio);
-    const pcm = new Int16Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      const v = input[Math.floor(i * ratio)];
-      pcm[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
-    }
-    // base64 the bytes (chunk ≈ 2.7 KB — ~8/s)
-    let bin = "";
-    const bytes = new Uint8Array(pcm.buffer);
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    sendChunk(btoa(bin));
-  };
-  source.connect(node);
-  node.connect(ctx.destination);
+  try {
+    stream = media;
+    ctx = new AudioContext();
+    const source = ctx.createMediaStreamSource(stream);
+    // 4096 samples per callback; we downsample whatever the context rate is → 16 kHz PCM16.
+    node = ctx.createScriptProcessor(4096, 1, 1);
+    const inRate = ctx.sampleRate;
+    node.onaudioprocess = (e) => {
+      const input = e.inputBuffer.getChannelData(0);
+      const ratio = inRate / 16000;
+      const outLen = Math.floor(input.length / ratio);
+      const pcm = new Int16Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const v = input[Math.floor(i * ratio)];
+        pcm[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+      }
+      // base64 the bytes (chunk ≈ 2.7 KB — ~8/s)
+      let bin = "";
+      const bytes = new Uint8Array(pcm.buffer);
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      sendChunk(btoa(bin));
+    };
+    source.connect(node);
+    node.connect(ctx.destination);
+  } catch (err) {
+    stopWakeListen();
+    media.getTracks().forEach((t) => t.stop());
+    throw err;
+  }
 }
 
 export function stopWakeListen(): void {

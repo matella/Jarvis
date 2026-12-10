@@ -36,7 +36,12 @@ function historyToTurn(m: HistoryMessage): ChatTurn {
 }
 
 export function useConversation(
-  opts: { onTts?: (wavBase64: string) => void; onReply?: (text: string, serverWillSpeak?: boolean) => void; onWake?: () => void } = {},
+  opts: {
+    onTts?: (wavBase64: string) => void;
+    onReply?: (text: string, serverWillSpeak?: boolean) => void;
+    onWake?: () => void;
+    onWakeError?: (detail: string) => void;
+  } = {},
 ) {
   const onTtsRef = useRef(opts.onTts);
   onTtsRef.current = opts.onTts;
@@ -44,6 +49,8 @@ export function useConversation(
   onReplyRef.current = opts.onReply;
   const onWakeRef = useRef(opts.onWake);
   onWakeRef.current = opts.onWake;
+  const onWakeErrorRef = useRef(opts.onWakeError);
+  onWakeErrorRef.current = opts.onWakeError;
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [presence, setPresence] = useState<PresenceState>("idle");
   const [conn, setConn] = useState<ConnState>("connecting");
@@ -96,15 +103,25 @@ export function useConversation(
       } else if (msg.kind === "presence") {
         if (isPresenceState(msg.state)) setPresence(msg.state);
       } else if (msg.kind === "transcript") {
-        if (msg.text) {
+        if (msg.text && msg.text.trim()) {
           const text = msg.text;
           setTurns((prev) => [...prev, { id: nextId(), role: "user", text }]);
+        } else {
+          stopAwait();
         }
       } else if (msg.kind === "wake") {
         onWakeRef.current?.();
+      } else if (msg.kind === "wake_error") {
+        const detail = msg.detail ?? "unavailable";
+        onWakeErrorRef.current?.(detail);
+        setTurns((prev) => [
+          ...prev,
+          { id: nextId(), role: "jarvis", text: `Wake word error: ${detail}` },
+        ]);
       } else if (msg.kind === "tts") {
         if (msg.wav) onTtsRef.current?.(msg.wav);
       } else if (msg.kind === "stt_error") {
+        stopAwait();
         const detail = msg.detail ?? "unavailable";
         setTurns((prev) => [
           ...prev,

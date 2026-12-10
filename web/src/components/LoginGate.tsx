@@ -6,7 +6,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { ApiError, api } from "../lib/api";
 
-type Phase = "checking" | "login" | "ready";
+type Phase = "checking" | "login" | "offline" | "ready";
 
 export function LoginGate({ children }: { children: React.ReactNode }) {
   const [phase, setPhase] = useState<Phase>("checking");
@@ -15,11 +15,17 @@ export function LoginGate({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   const probe = useCallback(async () => {
+    setPhase("checking");
     try {
       await api.facts.list(); // any protected route; 200 in open mode or with a valid session
       setPhase("ready");
     } catch (e) {
-      setPhase(e instanceof ApiError && e.status === 401 ? "login" : "ready");
+      if (e instanceof ApiError && e.status === 401) {
+        setPhase("login");
+      } else {
+        // Never fail-open on transient 502/network errors: show a retryable offline state.
+        setPhase("offline");
+      }
     }
   }, []);
 
@@ -46,6 +52,27 @@ export function LoginGate({ children }: { children: React.ReactNode }) {
     return (
       <div className="flex h-full items-center justify-center bg-void">
         <span className="label animate-pulse">connecting…</span>
+      </div>
+    );
+  }
+
+  if (phase === "offline") {
+    return (
+      <div className="atmosphere grain flex h-full items-center justify-center bg-void p-6">
+        <div className="w-full max-w-sm border border-edge bg-panel/40 p-6 text-center">
+          <div className="mb-1 font-display text-lg font-700 tracking-[0.3em] text-ink">JARVIS</div>
+          <div className="label mb-4 text-amber">gateway unreachable</div>
+          <p className="mb-4 text-xs text-steel">
+            Could not verify session with the gateway. Check the server is running and retry.
+          </p>
+          <button
+            type="button"
+            onClick={() => void probe()}
+            className="w-full border border-teal/40 bg-teal/15 py-2 text-xs uppercase tracking-widest text-teal transition hover:bg-teal/25"
+          >
+            retry
+          </button>
+        </div>
       </div>
     );
   }

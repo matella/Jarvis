@@ -40,6 +40,19 @@ describe("ArtifactRenderer", () => {
     expect(screen.getByText("docker.restart_container").tagName).toBe("CODE");
   });
 
+  it("renders a desktop link artifact with app badge, path, and auto-open flag", () => {
+    const a: Artifact = {
+      kind: "link",
+      title: "storm-codex · Matches",
+      data: { app: "storm-codex", path: "/matches", open: true },
+    };
+    render(<ArtifactRenderer artifact={a} />);
+    expect(screen.getByTestId("artifact-link")).toBeInTheDocument();
+    expect(screen.getByText("storm-codex")).toBeInTheDocument();
+    expect(screen.getByText("/matches")).toBeInTheDocument();
+    expect(screen.getByText(/auto-open/i)).toBeInTheDocument();
+  });
+
   it("falls back to JSON for an unknown artifact kind", () => {
     const a: Artifact = { kind: "mystery", title: "Raw", data: { a: 1 } };
     render(<ArtifactRenderer artifact={a} />);

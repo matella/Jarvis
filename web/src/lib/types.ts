@@ -29,6 +29,7 @@ export type Artifact =
   | { kind: "status_grid"; title: string; data: { items: { label: string; status: string }[] } }
   | { kind: "embed"; title: string; data: { url: string } }
   | { kind: "image"; title: string; data: { url: string; alt?: string } }
+  | { kind: "link"; title: string; data: { app?: string; path?: string; url?: string; open?: boolean } }
   | { kind: string; title: string; data: Record<string, unknown> };
 
 export interface TurnResult {

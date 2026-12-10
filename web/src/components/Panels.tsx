@@ -1,7 +1,9 @@
 // Read-only HUD panels over the gateway's REST reads: live health, state projection, recent
 // incidents, and the intent ledger. These are situational awareness; they never act.
 
-import { api, type HealthSnapshot } from "../lib/api";
+import { useState } from "react";
+
+import { api, type GpuStatus, type HealthSnapshot } from "../lib/api";
 import { usePoll } from "../lib/usePoll";
 
 function Panel({ title, children, right }: { title: string; children: React.ReactNode; right?: React.ReactNode }) {
@@ -116,6 +118,69 @@ export function IncidentsPanel() {
         ))}
         {rows.length === 0 && <div className="text-xs text-steel">all quiet</div>}
       </ul>
+    </Panel>
+  );
+}
+
+export function GpuPanel() {
+  const { data, refresh } = usePoll<GpuStatus>(api.gpu.status, 5000);
+  const [freeing, setFreeing] = useState(false);
+
+  const onFree = async () => {
+    setFreeing(true);
+    try {
+      await api.gpu.free();
+      await refresh();
+    } finally {
+      setFreeing(false);
+    }
+  };
+
+  return (
+    <Panel
+      title="GPU / VRAM"
+      right={
+        data?.reachable ? (
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] tracking-widest text-teal tabular">
+              {data.vram_held_gib} GiB
+            </span>
+            {data.model_count > 0 && (
+              <button
+                type="button"
+                disabled={freeing}
+                onClick={() => void onFree()}
+                className="border border-teal/30 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-teal hover:bg-teal/15 disabled:opacity-40"
+              >
+                {freeing ? "…" : "free"}
+              </button>
+            )}
+          </div>
+        ) : data ? (
+          <span className="text-[10px] tracking-widest text-[#ff7a45]">OFFLINE</span>
+        ) : null
+      }
+    >
+      {!data ? (
+        <div className="text-xs text-steel">checking…</div>
+      ) : !data.reachable ? (
+        <div className="text-xs text-steel">Ollama unreachable</div>
+      ) : data.resident.length === 0 ? (
+        <div className="text-xs text-steel">GPU idle — no model resident</div>
+      ) : (
+        <ul className="space-y-1.5 text-xs">
+          {data.resident.map((m) => (
+            <li key={m.model} className="flex items-center justify-between gap-2">
+              <span className="truncate text-ink" title={m.model}>{m.model}</span>
+              <span className="shrink-0 text-[11px] text-steel tabular">
+                {m.vram_gib}G · {m.processor}
+                {m.expires_in_s != null &&
+                  ` · ${m.expires_in_s < 120 ? `${m.expires_in_s}s` : `${Math.round(m.expires_in_s / 60)}m`}`}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
     </Panel>
   );
 }

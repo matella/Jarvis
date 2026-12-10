@@ -153,6 +153,39 @@ function Body({ artifact }: { artifact: Artifact }) {
         />
       );
     }
+    case "link": {
+      const d = artifact.data as { app?: string; path?: string; url?: string; open?: boolean };
+      const href = d.url ? safeUrl(d.url) : null;
+      return (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            {d.app && (
+              <span className="border border-teal/30 bg-teal/10 px-1.5 py-0.5 uppercase tracking-wider text-teal">
+                {d.app}
+              </span>
+            )}
+            <span className="font-mono text-ink">{d.path ?? d.url ?? "/"}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {d.open && (
+              <span className="text-[10px] uppercase tracking-widest text-amber">
+                auto-open (desktop)
+              </span>
+            )}
+            {href && href !== "about:blank" && (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="border border-teal/40 px-2 py-0.5 text-[10px] uppercase tracking-widest text-teal hover:bg-teal/15"
+              >
+                open ↗
+              </a>
+            )}
+          </div>
+        </div>
+      );
+    }
     case "weather":
       return <WeatherView data={artifact.data as unknown as WeatherData} />;
     case "auto":

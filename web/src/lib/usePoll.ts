@@ -1,35 +1,39 @@
 // Tiny polling hook for the read-only REST panels. Read display is never gated; it just refreshes.
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 export function usePoll<T>(fn: () => Promise<T>, intervalMs: number): {
   data: T | null;
   error: string | null;
+  refresh: () => Promise<void>;
 } {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const fnRef = useRef(fn);
+  fnRef.current = fn;
+  const aliveRef = useRef(true);
+
+  const refresh = useCallback(async () => {
+    try {
+      const result = await fnRef.current();
+      if (aliveRef.current) {
+        setData(result);
+        setError(null);
+      }
+    } catch (e) {
+      if (aliveRef.current) setError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
 
   useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const result = await fn();
-        if (alive) {
-          setData(result);
-          setError(null);
-        }
-      } catch (e) {
-        if (alive) setError(e instanceof Error ? e.message : String(e));
-      }
-    };
-    tick();
-    const id = window.setInterval(tick, intervalMs);
+    aliveRef.current = true;
+    void refresh();
+    const id = window.setInterval(() => void refresh(), intervalMs);
     return () => {
-      alive = false;
+      aliveRef.current = false;
       window.clearInterval(id);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [intervalMs]);
+  }, [intervalMs, refresh]);
 
-  return { data, error };
+  return { data, error, refresh };
 }

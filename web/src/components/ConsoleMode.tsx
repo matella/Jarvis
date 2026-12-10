@@ -4,7 +4,7 @@
 import type { ChatTurn, MicControl, PresenceState } from "../lib/types";
 import { Chat } from "./Chat";
 import { Orb } from "./Orb";
-import { HealthPanel, IncidentsPanel, IntentsPanel, StatePanel } from "./Panels";
+import { GpuPanel, HealthPanel, IncidentsPanel, IntentsPanel, StatePanel } from "./Panels";
 
 export function ConsoleMode({
   presence,
@@ -40,8 +40,9 @@ export function ConsoleMode({
       </div>
 
       {/* right rail */}
-      <div className="hidden min-h-0 grid-rows-[auto_minmax(0,1fr)_minmax(0,1fr)] gap-3 lg:grid">
+      <div className="hidden min-h-0 grid-rows-[auto_auto_minmax(0,1fr)_minmax(0,1fr)] gap-3 lg:grid">
         <HealthPanel />
+        <GpuPanel />
         <IncidentsPanel />
         <IntentsPanel />
       </div>

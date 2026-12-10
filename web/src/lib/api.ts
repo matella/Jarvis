@@ -116,8 +116,39 @@ export interface Rec {
   [k: string]: unknown;
 }
 
+export interface GpuModel {
+  model: string;
+  vram_gib: number;
+  size_gib: number;
+  processor: string;
+  expires_in_s: number | null;
+}
+
+export interface GpuStatus {
+  reachable: boolean;
+  resident: GpuModel[];
+  model_count: number;
+  vram_held_gib: number;
+}
+
+export interface ContainerEntry {
+  name: string;
+  state: string;
+  status: string;
+}
+
+export interface ContainersResponse {
+  containers: ContainerEntry[];
+  error?: string;
+}
+
 export const api = {
   health: () => getJSON<HealthSnapshot>("/health"),
+  containers: () => getJSON<ContainersResponse>("/api/containers"),
+  gpu: {
+    status: () => getJSON<GpuStatus>("/api/gpu"),
+    free: () => postJSON<{ reachable?: boolean; freed: string[] }>("/api/gpu/free"),
+  },
   events: (n = 20) => getJSON<Record<string, unknown>[]>(`/api/events?n=${n}`),
   state: () => getJSON<Record<string, unknown>[]>("/api/state"),
   incidents: (n = 20) => getJSON<Record<string, unknown>[]>(`/api/incidents?n=${n}`),
