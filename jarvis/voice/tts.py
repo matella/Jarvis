@@ -57,6 +57,8 @@ def _piper_synthesize(text: str) -> bytes:
             )
         except FileNotFoundError as exc:
             raise TTSUnavailable(f"piper binary not found: {s.piper_bin}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise TTSUnavailable("piper timed out") from exc
         except subprocess.CalledProcessError as exc:
             raise TTSUnavailable(f"piper failed: {exc.stderr or exc}") from exc
         fh.seek(0)
@@ -99,6 +101,11 @@ def _elevenlabs_synthesize(text: str) -> bytes:
     try:
         resp = guarded_request(url, data=body, timeout=30.0, headers={
             "xi-api-key": s.elevenlabs_api_key, "Content-Type": "application/json"})
-        return _pcm_to_wav(resp.read())
+        try:
+            return _pcm_to_wav(resp.read())
+        finally:
+            close = getattr(resp, "close", None)
+            if callable(close):
+                close()
     except Exception as exc:  # noqa: BLE001 — surface as the one TTS error type
         raise TTSUnavailable(f"elevenlabs failed: {type(exc).__name__}") from exc

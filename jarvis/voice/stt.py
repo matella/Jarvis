@@ -45,11 +45,13 @@ def _get_model():
         if _model is None:
             try:
                 from faster_whisper import WhisperModel
+                _model = WhisperModel(
+                    s.whisper_model, device=s.whisper_device, compute_type=s.whisper_compute
+                )
             except ImportError as exc:
                 raise STTUnavailable("faster-whisper not installed (pip install .[voice])") from exc
-            _model = WhisperModel(
-                s.whisper_model, device=s.whisper_device, compute_type=s.whisper_compute
-            )
+            except Exception as exc:  # noqa: BLE001 — bad model name / corrupt weights
+                raise STTUnavailable(f"could not load whisper model: {exc}") from exc
     return _model
 
 

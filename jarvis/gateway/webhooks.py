@@ -74,15 +74,19 @@ def verify(source: str, body: bytes, headers: dict[str, str]) -> None:
         raise WebhookUnverified(f"no signing secret or token configured for {source!r}")
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
 def _github_event(payload: dict[str, Any]) -> Event:
-    repo = sanitize(str(payload.get("repository", {}).get("full_name", "unknown")))
+    repo = sanitize(str(_as_dict(payload.get("repository")).get("full_name", "unknown")))
     is_push = "commits" in payload or "head_commit" in payload
     return Event(
         type="github.push" if is_push else "github.event",
         severity=Severity.info, source="webhook:github", entity_ref=f"repo:{repo}",
         occurred_at=utcnow(),
         payload={"repo": repo, "ref": sanitize(str(payload.get("ref", ""))),
-                 "sender": sanitize(str(payload.get("sender", {}).get("login", "")))},
+                 "sender": sanitize(str(_as_dict(payload.get("sender")).get("login", "")))},
         correlation_id=ids.new_id(ids.CORRELATION),
     )
 
@@ -114,7 +118,7 @@ def _norm(verb: str) -> str:
 def _arr_event(source: str, payload: dict[str, Any]) -> Event:
     """Radarr/Sonarr webhook → `<source>.<eventtype>` (e.g. radarr.grab, sonarr.download)."""
     etype = _norm(str(payload.get("eventType", "event")))
-    media = payload.get("movie") or payload.get("series") or {}
+    media = _as_dict(payload.get("movie")) or _as_dict(payload.get("series"))
     title = sanitize(str(media.get("title", payload.get("instanceName", source))))
     kind = "movie" if "movie" in payload else "series" if "series" in payload else source
     severity = Severity.warning if etype in ("health_issue", "manual_interaction_required") \
@@ -123,7 +127,7 @@ def _arr_event(source: str, payload: dict[str, Any]) -> Event:
         type=f"{source}.{etype}", severity=severity, source=f"webhook:{source}",
         entity_ref=f"{kind}:{title}", occurred_at=utcnow(),
         payload={"title": title, "event": etype,
-                 "quality": sanitize(str((payload.get("release") or {}).get("quality", ""))),
+                 "quality": sanitize(str(_as_dict(payload.get("release")).get("quality", ""))),
                  "message": sanitize(str(payload.get("message", "")))[:500]},
         correlation_id=ids.new_id(ids.CORRELATION),
     )
@@ -133,7 +137,9 @@ def _jellyseerr_event(payload: dict[str, Any]) -> Event:
     """Jellyseerr webhook → `jellyseerr.<notification_type>` (e.g. jellyseerr.media_pending)."""
     ntype = _norm(str(payload.get("notification_type", "notification")))
     subject = sanitize(str(payload.get("subject", "request")))
-    requested_by = sanitize(str((payload.get("request") or {}).get("requestedBy_username", "")))
+    requested_by = sanitize(
+        str(_as_dict(payload.get("request")).get("requestedBy_username", ""))
+    )
     severity = Severity.warning if ntype in ("media_failed", "issue_created") else Severity.info
     return Event(
         type=f"jellyseerr.{ntype}", severity=severity, source="webhook:jellyseerr",
@@ -154,12 +160,13 @@ def _generic_event(source: str, payload: dict[str, Any]) -> Event:
 
 
 def to_event(source: str, payload: dict[str, Any]) -> Event:
-    if source == "github":
+    src = source.strip().lower()
+    if src == "github":
         return _github_event(payload)
-    if source == "grafana":
+    if src == "grafana":
         return _grafana_event(payload)
-    if source in ("radarr", "sonarr"):
-        return _arr_event(source, payload)
-    if source == "jellyseerr":
+    if src in ("radarr", "sonarr"):
+        return _arr_event(src, payload)
+    if src == "jellyseerr":
         return _jellyseerr_event(payload)
-    return _generic_event(source, payload)
+    return _generic_event(src, payload)

@@ -8,9 +8,9 @@ before a wake (see voice/wake.WakeGate).
 
 from __future__ import annotations
 
+import array
+import math
 import threading
-
-import numpy as np
 
 from jarvis.config import get_settings
 
@@ -42,22 +42,33 @@ def _get_model():
 
 def detect(frame_pcm16: bytes, *, threshold: float = 0.5) -> bool:
     """True if the wake word fires in this frame (16 kHz mono PCM16, ≥400 samples)."""
+    if len(frame_pcm16) < 2 or (len(frame_pcm16) % 2) != 0:
+        return False
+    import numpy as np
+
     audio = np.frombuffer(frame_pcm16, dtype=np.int16)
     if audio.size == 0:
         return False
-    scores = _get_model().predict(audio)
+    model = _get_model()
+    with _lock:
+        scores = model.predict(audio)
     return any(v >= threshold for v in scores.values())
 
 
 def reset() -> None:
     """Clear detector state between utterances (it keeps an internal audio buffer)."""
-    if _model is not None:
-        _model.reset()
+    with _lock:
+        if _model is not None:
+            _model.reset()
 
 
 def rms_is_speech(frame_pcm16: bytes, *, threshold: int = 500) -> bool:
-    """Cheap VAD: RMS energy over the frame (PCM16). Good enough to find trailing silence."""
-    audio = np.frombuffer(frame_pcm16, dtype=np.int16)
-    if audio.size == 0:
+    """Cheap VAD: RMS energy over the frame (PCM16, stdlib-only). Good enough for trailing
+    silence without requiring numpy at import time."""
+    usable = len(frame_pcm16) - (len(frame_pcm16) % 2)
+    if usable <= 0:
         return False
-    return float(np.sqrt(np.mean(np.square(audio.astype(np.float64))))) >= threshold
+    samples = array.array("h")
+    samples.frombytes(frame_pcm16[:usable])
+    mean_sq = sum(s * s for s in samples) / len(samples)
+    return math.sqrt(mean_sq) >= threshold

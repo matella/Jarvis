@@ -61,13 +61,19 @@ def update_task(task_id: str, body: dict, p: Principal = Depends(_principal)) ->
     from jarvis.tasks.models import TaskPriority, TaskStatus
     fields: dict = {}
     if "title" in body:
-        fields["title"] = body["title"]
+        t = str(body["title"]).strip()
+        if not t:
+            raise HTTPException(400, "title cannot be empty")
+        fields["title"] = t
     if "notes" in body:
         fields["notes"] = body["notes"]
-    if "status" in body:
-        fields["status"] = TaskStatus(body["status"])
-    if "priority" in body:
-        fields["priority"] = TaskPriority(body["priority"])
+    try:
+        if "status" in body:
+            fields["status"] = TaskStatus(body["status"])
+        if "priority" in body:
+            fields["priority"] = TaskPriority(body["priority"])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if "due_at" in body:
         fields["due_at"], fields["set_due"] = body["due_at"], True
     with db.connect() as conn:
@@ -178,7 +184,10 @@ def update_document(doc_id: str, body: dict, p: Principal = Depends(_principal))
     from jarvis.documents.models import DocStatus
     fields: dict = {k: body[k] for k in ("title", "body_md") if k in body}
     if "status" in body:
-        fields["status"] = DocStatus(body["status"])
+        try:
+            fields["status"] = DocStatus(body["status"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     with db.connect() as conn:
         updated = repository.update(conn, doc_id, **fields)
     if updated is None:
@@ -370,9 +379,10 @@ def gpu_occupancy(p: Principal = Depends(_principal)) -> dict:
     `reachable:false` si le runtime Ollama ne répond pas (jamais d'erreur 500 inventée)."""
     _require(p, "read")
     from jarvis.models import gpu
-    if not gpu.reachable():
+    st = gpu.status_or_none()
+    if st is None:
         return {"reachable": False, "resident": [], "model_count": 0, "vram_held_gib": 0.0}
-    return {"reachable": True, **gpu.gpu_status()}
+    return {"reachable": True, **st}
 
 
 @router.post("/gpu/free")
@@ -380,8 +390,14 @@ def gpu_free(p: Principal = Depends(_principal)) -> dict:
     """Évince tous les modèles résidents (keep_alive=0). Réversible : rechargés à la prochaine
     requête. Op runtime déterministe — ne franchit pas la frontière LLM→infra."""
     _require(p, "chat")
+    _check_not_maintenance()
     from jarvis.models import gpu
-    return {"freed": gpu.free()}
+    try:
+        freed = gpu.free()
+    except Exception:  # noqa: BLE001 — Ollama unreachable → degrade, never 500
+        return {"reachable": False, "freed": []}
+    _audit(p, "gpu.free", "ollama", outcome=f"freed:{len(freed)}")
+    return {"reachable": True, "freed": freed}
 
 
 # ── Model cookbook ────────────────────────────────────────────────────────────────────────────
@@ -505,11 +521,13 @@ def routine_op(routine_id: str, op: str, p: Principal = Depends(_principal)) -> 
                 raise HTTPException(404, "routine not found")
         return {"id": routine_id, "enabled": op == "enable"}
     if op == "run":
+        _check_not_maintenance()
         from jarvis.routines.scheduler import run_routine
         with db.connect() as conn:
             routine = get_routine(conn, routine_id)
         if routine is None:
             raise HTTPException(404, "routine not found")
+        _audit(p, "routine.run", routine_id)
         return {"id": routine_id, "ran": True, "preview": run_routine(routine)[:500]}
     raise HTTPException(400, f"unknown op: {op} (enable|disable|run)")
 
@@ -579,7 +597,32 @@ def set_mode_api(body: dict, p: Principal = Depends(_principal)) -> dict:
         raise HTTPException(400, f"unknown mode: {body.get('mode')!r}") from exc
     with db.connect(autocommit=True) as conn:
         set_mode(conn, mode)
+    _audit(p, "settings.mode", mode.value)
     return {"mode": mode.value}
+
+
+def _check_not_maintenance() -> None:
+    """Honor the global maintenance kill-switch on side-effecting module endpoints."""
+    from jarvis.core.modes import Mode, get_mode
+    try:
+        with db.connect() as conn:
+            if hasattr(conn, "execute") and get_mode(conn) is Mode.maintenance:
+                raise HTTPException(423, "blocked: Jarvis is in maintenance mode")
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 — unit tests may supply a stub connection
+        pass
+
+
+def _audit(p: Principal, action: str, target: str, *, outcome: str = "ok") -> None:
+    """Best-effort audit log entry for operator-direct actions."""
+    from jarvis.audit.log import record
+    try:
+        with db.connect(autocommit=True) as conn:
+            if hasattr(conn, "execute"):
+                record(conn, actor=f"user:{p.actor}", action=action, target=target, outcome=outcome)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _run_tool(name: str, target: dict[str, Any]) -> dict[str, Any]:
@@ -588,6 +631,7 @@ def _run_tool(name: str, target: dict[str, Any]) -> dict[str, Any]:
     The operator's authenticated request IS the human gate (Hard Rule #1's gate is graded, not the
     boundary — the LLM still never calls this). Validation errors → 400; tool failures → 502.
     """
+    _check_not_maintenance()
     from jarvis.tools.registry import get_tool
     tool = get_tool(name)
     if tool is None:
@@ -598,4 +642,5 @@ def _run_tool(name: str, target: dict[str, Any]) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 — surface tool failure without leaking a stack trace
-        raise HTTPException(502, f"{type(exc).__name__}: {exc}") from exc
+        print(f"[modules_api] tool {name} failed: {exc!r}", flush=True)
+        raise HTTPException(502, f"tool {name} failed ({type(exc).__name__})") from exc

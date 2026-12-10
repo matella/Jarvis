@@ -30,10 +30,14 @@ def login_required() -> bool:
 
 
 def resolve_principal(token: str | None, authorization: str | None) -> Principal:
-    """Shared auth core (REST + WS): a valid DB-backed session token → the operator; else, if login
-    is required, reject; else fall back to the static `gateway_token` / open-dev mode. Raises
-    AuthError on failure (callers map it to 401 / a WS close)."""
+    """Shared auth core (REST + WS): static `gateway_token` (constant-time, no DB hit), or a valid
+    DB-backed session token → the operator; else, if login is required, reject; else open-dev.
+    Raises AuthError on failure (callers map it to 401 / a WS close)."""
+    import hmac
+
     s = get_settings()
+    if s.gateway_token and token and hmac.compare_digest(token, s.gateway_token):
+        return Principal(actor=s.gateway_actor, scopes=ALL_SCOPES)
     if token:
         with db.connect() as conn:
             if sessions.resolve_session(conn, token):

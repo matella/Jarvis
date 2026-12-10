@@ -8,8 +8,9 @@ the existing M4 gate. Local homelab only — never expose this.
 
 from __future__ import annotations
 
+import asyncio
 import base64
-
+import binascii
 from typing import Any
 
 from fastapi import (
@@ -80,9 +81,13 @@ def create_app() -> FastAPI:
                 conn, ttl_days=s.app_session_ttl_days,
                 user_agent=request.headers.get("user-agent"),
             )
+        is_https = (
+            request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        )
         response.set_cookie(
             s.app_session_cookie, token, httponly=True, samesite="lax",
-            secure=request.url.scheme == "https", max_age=s.app_session_ttl_days * 86400, path="/",
+            secure=is_https, max_age=s.app_session_ttl_days * 86400, path="/",
         )
         return {"ok": True, "token": token}
 
@@ -101,11 +106,12 @@ def create_app() -> FastAPI:
     @app.get("/api/events")
     def events(n: int = 20, principal: Principal = Depends(_principal)) -> list[dict]:
         _require(principal, "read")
+        limit = max(1, min(n, 200))
         with db.connect() as conn:
             rows = conn.execute(
                 "SELECT id, occurred_at, type, severity, entity_ref, correlation_id "
                 "FROM events ORDER BY id DESC LIMIT %s",
-                (min(n, 200),),
+                (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -127,7 +133,7 @@ def create_app() -> FastAPI:
         from jarvis.incidents.repository import list_incidents
 
         with db.connect() as conn:
-            return [i.model_dump(mode="json") for i in list_incidents(conn, min(n, 100))]
+            return [i.model_dump(mode="json") for i in list_incidents(conn, max(1, min(n, 100)))]
 
     @app.get("/api/intents")
     def intents(n: int = 20, principal: Principal = Depends(_principal)) -> list[dict]:
@@ -136,7 +142,7 @@ def create_app() -> FastAPI:
             rows = conn.execute(
                 "SELECT intent_id, type, status, requested_by, created_at, correlation_id "
                 "FROM intents ORDER BY created_at DESC LIMIT %s",
-                (min(n, 200),),
+                (max(1, min(n, 200)),),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -146,7 +152,7 @@ def create_app() -> FastAPI:
         with db.connect() as conn:
             rows = conn.execute(
                 "SELECT entity, kind, sample, ts FROM metrics ORDER BY ts DESC LIMIT %s",
-                (min(n, 500),),
+                (max(1, min(n, 500)),),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -205,6 +211,9 @@ def create_app() -> FastAPI:
                     service.reject(conn, intent_id)
                     record(conn, actor=actor, action="intent.reject", target=intent_id)
                     return {"status": "rejected"}
+                from jarvis.core.modes import Mode, get_mode
+                if get_mode(conn) is Mode.maintenance:
+                    raise service.ModeBlocked("execution blocked: mode=maintenance")
                 service.approve(conn, intent_id)
                 record(conn, actor=actor, action="intent.approve", target=intent_id)
                 execution = service.execute(conn, intent_id)
@@ -213,6 +222,8 @@ def create_app() -> FastAPI:
                 return {"status": "executed", "outcome": execution.outcome.value}
             except service.IntentNotFound as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except service.InvalidStateTransition as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except (service.ApprovalRequired, service.ModeBlocked) as exc:
                 return {"status": "gated", "detail": str(exc)}
 
@@ -224,7 +235,7 @@ def create_app() -> FastAPI:
         from jarvis.memory.governance import list_memories
 
         with db.connect() as conn:
-            return [dict(r) for r in list_memories(conn, kind=kind, limit=min(n, 200))]
+            return [dict(r) for r in list_memories(conn, kind=kind, limit=max(1, min(n, 200)))]
 
     @app.post("/feedback")
     def feedback(
@@ -254,6 +265,19 @@ def create_app() -> FastAPI:
 
         return fetch_snapshot()
 
+    @app.get("/api/containers")
+    def containers(principal: Principal = Depends(_principal)) -> dict[str, Any]:
+        """Docker containers (name/state/status) for the operator console / Aegis — read-only.
+        Degrades to an empty list (never 500) when docker is briefly unavailable."""
+        _require(principal, "read")
+        from jarvis.ingest.reconcile import list_containers
+
+        try:
+            return {"containers": list_containers(get_settings().docker_context, timeout=10)}
+        except Exception as exc:  # noqa: BLE001 — docker unavailable → empty, never fail the call
+            print(f"[containers] list failed: {exc!r}", flush=True)
+            return {"containers": [], "error": "docker unavailable"}
+
     @app.post("/inbound/{source}")
     async def inbound(source: str, request: Request) -> dict[str, Any]:
         """Signed push from GitHub/Grafana/etc → a verified, sanitized event on the spine."""
@@ -262,7 +286,13 @@ def create_app() -> FastAPI:
         from jarvis.events.stream import emit_event
         from jarvis.gateway import webhooks
 
+        max_bytes = 256 * 1024
+        cl = request.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > max_bytes:
+            raise HTTPException(status_code=413, detail="payload too large")
         body = await request.body()
+        if len(body) > max_bytes:
+            raise HTTPException(status_code=413, detail="payload too large")
         try:
             webhooks.verify(source, body, dict(request.headers))
         except webhooks.WebhookUnverified as exc:
@@ -308,16 +338,18 @@ async def _send_presence(socket: WebSocket, state: str) -> None:
 
 
 async def _serve_ws(socket: WebSocket) -> None:
-    # Auth from the Authorization header or a `token` query param (browsers can't set WS headers).
-    # Same resolver as REST: a session token (the app passes ?token=<session>) → operator; else if a
-    # passphrase is configured, reject; else open-dev. Keeps chat gated whenever the app is.
+    # Auth from session cookie (browser), `?token=` query param, or Authorization header.
+    # Same resolver as REST: a session token → operator; static gateway_token; else open-dev.
+    from jarvis.config import get_settings
     from jarvis.gateway.deps import resolve_principal
 
+    s = get_settings()
     auth_header = socket.headers.get("authorization")
+    cookie_tok = socket.cookies.get(s.app_session_cookie)
     qtok = socket.query_params.get("token")
-    token = qtok or _bearer_token(auth_header)
+    token = cookie_tok or qtok or _bearer_token(auth_header)
     try:
-        principal = resolve_principal(token, auth_header)
+        principal = await asyncio.to_thread(resolve_principal, token, auth_header)
     except AuthError:
         await socket.close(code=4401)
         return
@@ -329,23 +361,39 @@ async def _serve_ws(socket: WebSocket) -> None:
     # The client passes its last conversation id (?cid=) so a refresh resumes the same thread
     # instead of starting a blank one. Ownership is checked server-side (resume_or_start).
     prior_cid = socket.query_params.get("cid") or None
-    with db.connect(autocommit=True) as conn:
-        session = resume_or_start(conn, actor=principal.actor, conversation_id=prior_cid)
-        session.scopes = principal.scopes
-        await socket.send_json({"kind": "ready", "conversation_id": session.conversation_id})
-        history = history_for_display(conn, session.conversation_id)
-        if history:
-            await socket.send_json({
-                "kind": "history",
-                "messages": [
-                    {"role": m["role"], "content": m["content"], "artifacts": m["artifacts"]}
-                    for m in history
-                ],
-            })
-        await _send_presence(socket, presence.baseline_presence(conn))
+
+    def _init_session() -> tuple[Any, list[dict], str]:
+        with db.connect(autocommit=True) as conn:
+            sess = resume_or_start(conn, actor=principal.actor, conversation_id=prior_cid)
+            sess.scopes = principal.scopes
+            hist = history_for_display(conn, sess.conversation_id)
+            base = presence.baseline_presence(conn)
+            return sess, hist, base
+
+    session, history, base_state = await asyncio.to_thread(_init_session)
+    await socket.send_json({"kind": "ready", "conversation_id": session.conversation_id})
+    if history:
+        await socket.send_json({
+            "kind": "history",
+            "messages": [
+                {"role": m["role"], "content": m["content"], "artifacts": m["artifacts"]}
+                for m in history
+            ],
+        })
+    await _send_presence(socket, base_state)
 
     from jarvis.voice.wake import WakeGate
     wake_gate = WakeGate()
+
+    async def _restore_presence() -> None:
+        def _base() -> str:
+            try:
+                with db.connect(autocommit=True) as conn:
+                    return presence.baseline_presence(conn)
+            except Exception:  # noqa: BLE001
+                return presence.IDLE
+
+        await _send_presence(socket, await asyncio.to_thread(_base))
 
     try:
         while True:
@@ -361,9 +409,25 @@ async def _serve_ws(socket: WebSocket) -> None:
                     await socket.send_json({"kind": "wake_error",
                                             "detail": "wake word disabled or model missing"})
                     continue
-                frame = base64.b64decode(msg.get("pcm", ""))
+                pcm_b64 = msg.get("pcm", "")
+                if not isinstance(pcm_b64, str) or len(pcm_b64) > 256 * 1024:
+                    await socket.send_json({"kind": "wake_error", "detail": "invalid audio chunk"})
+                    continue
+                try:
+                    frame = base64.b64decode(pcm_b64, validate=True)
+                except (binascii.Error, ValueError):
+                    await socket.send_json({"kind": "wake_error", "detail": "invalid base64 pcm"})
+                    continue
+                if len(frame) < 2 or (len(frame) % 2) != 0:
+                    continue
                 if not wake_gate.active:
-                    if wakeword.detect(frame):
+                    try:
+                        fired = await asyncio.to_thread(wakeword.detect, frame)
+                    except Exception as exc:  # noqa: BLE001
+                        await socket.send_json({"kind": "wake_error",
+                                                "detail": f"detector failed: {type(exc).__name__}"})
+                        continue
+                    if fired:
                         wake_gate.wake()
                         wakeword.reset()
                         await socket.send_json({"kind": "wake"})
@@ -375,34 +439,37 @@ async def _serve_ws(socket: WebSocket) -> None:
                 wav = _pcm_to_wav(wake_gate.take(), rate=16000)
                 utterance = await _transcribe(socket, base64.b64encode(wav).decode())
                 if not utterance:
+                    await _restore_presence()
                     continue
             # Voice transport: audio in → STT → the SAME conversation path; TTS audio back out.
             elif (msg or {}).get("kind") == "audio":
                 utterance = await _transcribe(socket, msg.get("wav", ""))
                 if not utterance:
+                    await _restore_presence()
                     continue
             else:
-                utterance = (msg or {}).get("text", "").strip()
+                utterance = str((msg or {}).get("text", "")).strip()
             if not utterance:
                 continue
             await _send_presence(socket, presence.THINKING)
-            # respond() is synchronous (DB + one inference); run it and stream the result. A
-            # failure here (model unreachable, DB blip) must degrade to a spoken apology, NOT
-            # crash the socket — the deterministic spine keeps running regardless.
+            # respond() is synchronous (DB + one inference); run it in a worker thread so other
+            # requests, /health, and WS heartbeats never stall. Failures degrade cleanly.
             try:
-                with db.connect(autocommit=True) as conn:
-                    result = convo.respond(conn, session, utterance)
-                    # will_speak: server TTS will follow → the client must NOT browser-speak too
-                    # (before server TTS existed the browser voice was the only one; with both
-                    # active the operator heard two voices at once).
-                    from jarvis.voice import tts as _tts
-                    await socket.send_json(
-                        {"kind": "turn", "result": result.model_dump(mode="json"),
-                         "will_speak": bool(_tts.available() and result.message)}
-                    )
-                    await _send_presence(socket, presence.SPEAKING)
-                    await _speak(socket, result.message)
-                    await _send_presence(socket, presence.baseline_presence(conn))
+                def _run_turn(text: str = utterance) -> tuple[convo.TurnResult, str]:
+                    with db.connect(autocommit=True) as conn:
+                        res = convo.respond(conn, session, text)
+                        return res, presence.baseline_presence(conn)
+
+                result, after_presence = await asyncio.to_thread(_run_turn)
+                # will_speak: server TTS will follow → the client must NOT browser-speak too.
+                from jarvis.voice import tts as _tts
+                await socket.send_json(
+                    {"kind": "turn", "result": result.model_dump(mode="json"),
+                     "will_speak": bool(_tts.available() and result.message)}
+                )
+                await _send_presence(socket, presence.SPEAKING)
+                await _speak(socket, result.message)
+                await _send_presence(socket, after_presence)
             except WebSocketDisconnect:
                 raise
             except Exception as exc:  # noqa: BLE001 — degrade, don't drop the connection
@@ -421,13 +488,12 @@ async def _serve_ws(socket: WebSocket) -> None:
 
 async def _transcribe(socket: WebSocket, wav_b64: str) -> str:
     """Decode + STT an inbound audio message; echo the transcript so the UI can show it."""
-    import base64
-
     from jarvis.voice import stt
 
     await _send_presence(socket, presence.LISTENING)
     try:
-        text = stt.transcribe(base64.b64decode(wav_b64))
+        raw = base64.b64decode(wav_b64)
+        text = await asyncio.to_thread(stt.transcribe, raw)
     except Exception as exc:  # noqa: BLE001 — STT unavailable/failed degrades gracefully
         await socket.send_json({"kind": "stt_error", "detail": str(exc)})
         return ""
@@ -437,14 +503,12 @@ async def _transcribe(socket: WebSocket, wav_b64: str) -> str:
 
 async def _speak(socket: WebSocket, text: str) -> None:
     """Synthesize the reply to audio and stream it (the orb's AnalyserNode reacts to it)."""
-    import base64
-
     from jarvis.voice import tts
 
     if not tts.available() or not text:
         return
     try:
-        wav = tts.synthesize(text)
+        wav = await asyncio.to_thread(tts.synthesize, text)
     except Exception:  # noqa: BLE001 — TTS is best-effort; the text turn already went out
         return
     await socket.send_json({"kind": "tts", "wav": base64.b64encode(wav).decode()})

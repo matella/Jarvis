@@ -97,19 +97,24 @@ def mint_session(
 def resolve_session(
     conn: psycopg.Connection, token: str, *, now: Callable[[], datetime] = utcnow
 ) -> bool:
-    """True if the token maps to a live (not revoked, not expired) session; slides last_seen_at."""
+    """True if the token maps to a live (not revoked, not expired) session; slides last_seen_at
+    at most once every 5 minutes to avoid write amplification / row-lock contention on polling."""
     if not token:
         return False
+    cur_now = now()
+    th = hash_token(token)
     row = conn.execute(
-        "SELECT expires_at, revoked FROM app_sessions WHERE token_hash = %s",
-        (hash_token(token),),
+        "SELECT expires_at, revoked, last_seen_at FROM app_sessions WHERE token_hash = %s",
+        (th,),
     ).fetchone()
-    if row is None or row["revoked"] or row["expires_at"] <= now():
+    if row is None or row["revoked"] or row["expires_at"] <= cur_now:
         return False
-    conn.execute(
-        "UPDATE app_sessions SET last_seen_at = %s WHERE token_hash = %s",
-        (now(), hash_token(token)),
-    )
+    last_seen = row.get("last_seen_at") if isinstance(row, dict) else None
+    if last_seen is None or (cur_now - last_seen) >= timedelta(minutes=5):
+        conn.execute(
+            "UPDATE app_sessions SET last_seen_at = %s WHERE token_hash = %s",
+            (cur_now, th),
+        )
     return True
 
 

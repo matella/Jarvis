@@ -30,14 +30,11 @@ _DOCKER_STATE = {
 }
 
 
-def real_containers(context: str) -> dict[str, str]:
-    """Reality per `docker ps -a`: {name: status}. Raises on docker failure (caller skips)."""
-    proc = subprocess.run(
-        ["docker", "--context", context, "ps", "-a", "--format", "{{json .}}"],
-        capture_output=True, text=True, timeout=30, check=True,
-    )
-    out: dict[str, str] = {}
-    for line in proc.stdout.splitlines():
+def parse_ps(stdout: str) -> list[dict[str, str]]:
+    """Pure: parse `docker ps -a --format {{json .}}` lines → [{name, state, status}], name-sorted.
+    Bad/blank lines are skipped. `state` is lower-cased; `status` is docker's human string."""
+    out: list[dict[str, str]] = []
+    for line in stdout.splitlines():
         line = line.strip()
         if not line:
             continue
@@ -45,10 +42,36 @@ def real_containers(context: str) -> dict[str, str]:
             raw = json.loads(line)
         except json.JSONDecodeError:
             continue
-        name, state = raw.get("Names", ""), (raw.get("State") or "").lower()
+        if not isinstance(raw, dict):
+            continue
+        name = raw.get("Names", "")
         if name:
-            out[name] = _DOCKER_STATE.get(state, state or "unknown")
-    return out
+            out.append({
+                "name": str(name),
+                "state": (raw.get("State") or "").lower(),
+                "status": str(raw.get("Status") or ""),
+            })
+    return sorted(out, key=lambda c: c["name"])
+
+
+def list_containers(context: str, *, timeout: int = 10) -> list[dict[str, str]]:
+    """`docker ps -a` → [{name, state, status}] for the operator console. Raises on failure."""
+    from jarvis.core.remote import docker_cmd
+
+    proc = subprocess.run(
+        docker_cmd(context, "ps", "-a", "--format", "{{json .}}"),
+        capture_output=True, text=True, timeout=timeout, check=True,
+    )
+    return parse_ps(proc.stdout)
+
+
+def real_containers(context: str) -> dict[str, str]:
+    """Reality per `docker ps -a`: {name: status}. Raises on docker failure (caller skips)."""
+    rows = list_containers(context, timeout=30)
+    return {
+        c["name"]: _DOCKER_STATE.get(c["state"], c["state"] or "unknown")
+        for c in rows
+    }
 
 
 def _emit(event_type: str, name: str, **payload) -> None:
