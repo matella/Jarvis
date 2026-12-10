@@ -4,6 +4,35 @@
 > It is the cheapest way to reload project state without re-reading the codebase.
 > Keep it short. If a section grows past a few lines, the work belongs in a commit, not here.
 
+## Latest — Deep Code Review, Hardening & Aegis/GPU Wiring (2026-06)
+- **Storm Codex → Jarvis bridge + brief (commits `47b145c..eac30d9`):** `ingest/hots_matches.py`
+  bridges `storm-codex:match_completed` → `hots.match_completed` spine events; `notify/hots_brief.py`
+  pushes FR post-game briefs (multi-account `HOTS_PLAYER_NAME`).
+- **GPU view + Aegis readiness (`b9d96b1`, `fc8b954`, PR #1 `feat/api-containers`):**
+  `jarvis gpu` CLI, `GET /api/gpu`, `POST /api/gpu/free`, `GET /api/containers` (reconcile `parse_ps`
+  + `list_containers`), desktop `Artifact(kind="link")` on HotS presentations (`storm-codex` routing
+  + `ArtifactRenderer` `kind="link"` card + `GpuPanel` in ConsoleMode).
+- **Deep code review fixes (all subsystems hardened):**
+  - **Security & boundaries:** strict `read_only=True` on MCP `jarvis_ask` + loopback-default
+    `MCP_BIND` + optional `MCP_TOKEN` bearer auth; `intents/service.py` state-transition guards +
+    `cancel()`; `calc.py` DoS limits (`9^9^9`, `factorial`) + exact large ints; `code_sandbox.py`
+    timeout container cleanup + `noexec` tmpfs + `--pull never`; `remote.ssh_cmd()` `--` guard +
+    `shlex.quote` in `backup.py` + symlink/atomic hardening in `code.edit_file`; `sanitize.py` fixed
+    not to mangle domains/dates while catching modern keys & frame breakouts; `jellyseerr`/`mail`
+    egress-guarded.
+  - **Reliability & concurrency:** fixed `_present_data ↔ _reason` infinite recursion on empty
+    tables; fixed `_looks_like_restart` & `_wants_gpu_free` question hijacking; offloaded blocking
+    `/ws` & MCP calls via `asyncio.to_thread`; fixed `github.py` `asyncio.run()` inside running event
+    loops; fixed `config.py` `NoDecode` CSV crash on 5 `list[str]` settings; fixed `ops/health.py`
+    Redis-down 500; fixed Pi-hole `DELETE /api/auth` session leak; fixed Ollama `unload` embedding
+    fallback + `:latest` tag normalization + Go zero-time `expires_at`; cached Redis client pool;
+    monotonic projector deletes; consistent `REPEATABLE READ` snapshots; `supervisor.py` SIGTERM +
+    `reactor_enabled=False` hot-loop fix; `news` empty-embedding bailout, non-poisoning translation
+    retries, parameterized SQL & archive-safe publish, FR-preserving evening brief.
+  - **Frontend (`web/`):** fixed >64 KB voice recording stack overflow, `wake_error`/empty-STT stuck
+    states, reactive wake toggle, `LoginGate` fail-closed offline state, `kind="link"` renderer, and
+    Console `GpuPanel`.
+
 ## Current milestone — "Make Jarvis smarter" program (live on the box)
 - **Wave 0 (done):** behavioral eval — `jarvis/eval/{behavior,cases}.py`, 108 example use-cases,
   `make eval` (GPU-free routing regression). `fastpath_route()`/`_present_target()` now the single

@@ -67,13 +67,17 @@ def test_ask_runs_conversation(monkeypatch) -> None:
         class route:  # noqa: N801 — mimic TurnRoute enum member
             value = "answer"
 
+    seen: dict = {}
+
+    def _fake_respond(conn, session, q, **kw):
+        seen.update(kw)
+        return _Result()
+
     monkeypatch.setattr(mcp_srv.db, "connect", lambda **k: _Ctx(object()))
-    monkeypatch.setattr("jarvis.conversation.store.start_conversation",
-                        lambda conn, actor: object())
-    monkeypatch.setattr("jarvis.agents.conversation.respond",
-                        lambda conn, session, q: _Result())
+    monkeypatch.setattr("jarvis.agents.conversation.respond", _fake_respond)
     out = mcp_srv.ask("salut ?")
     assert out == {"answer": "Bonjour.", "route": "answer"}
+    assert seen.get("read_only") is True
     assert mcp_srv.ask("") == {"error": "empty question"}
 
 

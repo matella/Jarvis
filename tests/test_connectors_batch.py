@@ -126,5 +126,6 @@ def test_restart_fastpath_unknown_target(monkeypatch) -> None:
 def test_restart_routing() -> None:
     assert convo.fastpath_route("redémarre le conteneur it-tools") == "restart"
     assert convo.fastpath_route("restart pihole please") == "restart"
-    # "when did the server restart?" also routes here — acceptable (it asks, no action)
-    assert convo.fastpath_route("when did the server restart?") == "restart"
+    # Questions about restarts must NOT be hijacked into _propose_restart
+    assert convo.fastpath_route("when did the server restart?") == "llm"
+    assert convo.fastpath_route("Can you restart a container right now by yourself?") == "llm"
