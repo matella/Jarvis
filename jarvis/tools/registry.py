@@ -7,7 +7,7 @@ agent proposals; everything else is rejected at the boundary. M4 ships one real 
 
 from __future__ import annotations
 
-import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -99,10 +99,10 @@ def _validate_path(target: dict[str, Any]) -> str:
     path = target.get("path")
     if not isinstance(path, str) or not path:
         raise ValueError(f"invalid edit path: {path!r}")
-    norm = os.path.normpath(path)
+    norm = posixpath.normpath(path)
     if ".." in norm.split("/"):
         raise ValueError(f"path escapes via '..': {path!r}")
-    root = os.path.normpath(get_settings().code_repo_path)
+    root = posixpath.normpath(get_settings().code_repo_path)
     if norm == root or not norm.startswith(root.rstrip("/") + "/"):
         raise ValueError(f"path outside repo root {root!r}: {norm!r}")
     return norm
@@ -133,7 +133,7 @@ def _edit_run(target: dict[str, Any], *, timeout_s: int) -> dict[str, Any]:
     content = target.get("new_content", "")
     _validate_content(path, content)
     settings = get_settings()
-    root = os.path.normpath(settings.code_repo_path)
+    root = posixpath.normpath(settings.code_repo_path)
     backup = f"{path}.jarvis.bak"
     tmp = f"{path}.jarvis.tmp.$$"
     qpath, qroot, qbak, qtmp = (

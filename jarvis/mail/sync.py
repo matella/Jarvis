@@ -129,12 +129,13 @@ def ingest_raw(
     account: str,
     triage_on: bool = True,
     chat_fn: Callable[..., dict] | None = None,
-    conn_factory=db.connect,
+    conn_factory: Callable[[], Any] | None = None,
 ) -> int:
     """Parse + upsert + triage a batch of (uid, raw) messages. Already-cached uids are skipped (no
     re-fetch parse, no re-triage), so a periodic re-poll only does work for genuinely new mail.
     Returns the count of NEW messages ingested."""
-    with conn_factory() as conn:
+    factory = conn_factory or db.connect
+    with factory() as conn:
         seen = repository.existing_uids(conn, account, [uid for uid, _ in messages])
         new = 0
         for uid, raw in messages:
