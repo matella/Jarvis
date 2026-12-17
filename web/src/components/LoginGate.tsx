@@ -8,7 +8,13 @@ import { ApiError, api } from "../lib/api";
 
 type Phase = "checking" | "login" | "offline" | "ready";
 
-export function LoginGate({ children }: { children: React.ReactNode }) {
+export function LoginGate({
+  children,
+  onOpenSettings,
+}: {
+  children: React.ReactNode;
+  onOpenSettings?: () => void;
+}) {
   const [phase, setPhase] = useState<Phase>("checking");
   const [passphrase, setPassphrase] = useState("");
   const [busy, setBusy] = useState(false);
@@ -72,6 +78,15 @@ export function LoginGate({ children }: { children: React.ReactNode }) {
           >
             retry
           </button>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="mt-2 w-full border border-edge py-2 text-xs uppercase tracking-widest text-steel transition hover:text-ink"
+            >
+              connection settings
+            </button>
+          )}
         </div>
       </div>
     );
@@ -99,6 +114,15 @@ export function LoginGate({ children }: { children: React.ReactNode }) {
           >
             {busy ? "…" : "enter"}
           </button>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="mt-2 w-full border border-edge py-2 text-xs uppercase tracking-widest text-steel transition hover:text-ink"
+            >
+              connection settings
+            </button>
+          )}
         </form>
       </div>
     );

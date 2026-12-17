@@ -105,12 +105,14 @@ def build_tool(m: PluginManifest) -> Tool:
     def _run(target: dict[str, Any], *, timeout_s: int) -> dict[str, Any]:
         from jarvis.security.egress import guarded_request
 
+        method = m.method.upper()
         url = render(m.url, target, m.args)
         data = None
-        if m.method.upper() != "GET" and m.body:
+        if method != "GET" and m.body:
             data = json.dumps(_render_body(m.body, target, m.args)).encode()
-        headers = {"Content-Type": "application/json", **m.headers}
-        guarded_request(url, data=data, headers=headers, timeout=timeout_s).read()
+        headers = ({"Content-Type": "application/json", **m.headers}
+                   if data is not None else dict(m.headers))
+        guarded_request(url, data=data, headers=headers, timeout=timeout_s, method=method).read()
         return {"plugin": m.name, "url": url}
 
     def _preview(target: dict[str, Any]) -> dict[str, Any]:

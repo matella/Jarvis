@@ -17,6 +17,7 @@ from typing import Any
 
 from jarvis import db, ids
 from jarvis.config import get_settings
+from jarvis.core.remote import docker_cmd
 from jarvis.events.models import Event, Severity, utcnow
 from jarvis.events.stream import emit_event
 from jarvis.ingest.metrics_store import insert_samples, prune_older_than
@@ -73,7 +74,7 @@ def _safe_int(text: Any) -> int:
 
 def sample_docker_stats(context: str) -> list[Sample]:
     proc = subprocess.run(
-        ["docker", "--context", context, "stats", "--no-stream", "--format", "{{json .}}"],
+        docker_cmd(context, "stats", "--no-stream", "--format", "{{json .}}"),
         capture_output=True, text=True, timeout=30,
     )
     samples: list[Sample] = []

@@ -14,19 +14,20 @@ import psycopg
 
 from jarvis import db
 from jarvis.config import get_settings
+from jarvis.core.remote import docker_cmd
 
 Edge = tuple[str, str, str]  # (src_entity, dst_entity, relation)
 
 
 def _inspect_all(context: str) -> list[dict]:
     names = subprocess.run(
-        ["docker", "--context", context, "ps", "--format", "{{.Names}}"],
+        docker_cmd(context, "ps", "--format", "{{.Names}}"),
         capture_output=True, text=True, timeout=30,
     ).stdout.split()
     if not names:
         return []
     proc = subprocess.run(
-        ["docker", "--context", context, "inspect", "--format", "{{json .}}", *names],
+        docker_cmd(context, "inspect", "--format", "{{json .}}", *names),
         capture_output=True, text=True, timeout=60,
     )
     out: list[dict] = []

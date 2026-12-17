@@ -6,6 +6,7 @@ import asyncio
 import json
 import subprocess
 import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime
 
 import pytest
@@ -19,12 +20,12 @@ from jarvis.cli.main import app as cli_app
 from jarvis.config import Settings
 from jarvis.connectors import arr, github, hots_overlay, pihole
 from jarvis.conversation.store import Session
-from jarvis.core import planner, remote
+from jarvis.core import plan_executor, planner, remote
 from jarvis.core.modes import Mode
 from jarvis.core.supervisor import workers
 from jarvis.events.models import Event, Severity
-from jarvis.gateway import webhooks
-from jarvis.ingest import hots_matches
+from jarvis.gateway import auth, webhooks
+from jarvis.ingest import deploy, docker_events, hots_matches, metrics, topology
 from jarvis.intents import service as intent_service
 from jarvis.intents.models import Intent, IntentReasoning, IntentStatus
 from jarvis.models import gpu as gpu_mod
@@ -34,7 +35,7 @@ from jarvis.news import worker as news_worker
 from jarvis.news.models import NewsArticle, NewsStory
 from jarvis.notify import hots_brief
 from jarvis.ops import health as health_mod
-from jarvis.orchestration.models import PlanStep, StepKind
+from jarvis.orchestration.models import Plan, PlanStatus, PlanStep, StepKind
 from jarvis.security.sanitize import sanitize, wrap_untrusted
 from jarvis.voice import wakeword
 from jarvis.voice.wake import WakeGate
@@ -464,3 +465,108 @@ def test_wakeword_rms_stdlib_and_odd_bytes() -> None:
     assert wakeword.rms_is_speech(b"\xff\x3f" * 100) is True
     assert wakeword.detect(b"\x00") is False  # odd byte length never crashes
     assert json.loads('{"ok": true}')["ok"] is True
+
+
+# ── Review Round 1 regressions: plan_executor, ingest docker_cmd, WS frames ───────────────────
+
+def test_execute_plan_rejects_non_executable_status_and_cli_handles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @contextmanager
+    def _fake_conn(**_kw):
+        yield object()
+
+    monkeypatch.setattr(plan_executor.db, "connect", _fake_conn)
+    for status in (
+        PlanStatus.rejected,
+        PlanStatus.completed,
+        PlanStatus.failed,
+        PlanStatus.running,
+    ):
+        bad = Plan(plan_id="pln_1", goal="g", status=status, correlation_id="corr_1")
+        monkeypatch.setattr(plan_executor, "get_plan", lambda conn, pid, p=bad: p)
+        with pytest.raises(planner.PlanRejected, match=status.value):
+            plan_executor.execute_plan("pln_1")
+
+    res = CliRunner().invoke(cli_app, ["plan", "run", "pln_1"])
+    assert res.exit_code == 1
+    assert "plan cannot run" in res.stdout
+
+
+def test_docker_ingesters_omit_context_when_blank(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="")
+
+    class _FakePopen:
+        def __init__(self, cmd, **kw):
+            seen_cmds.append(list(cmd))
+            self.stdout = iter([])
+
+        def terminate(self):
+            pass
+
+    monkeypatch.setattr(metrics.subprocess, "run", fake_run)
+    monkeypatch.setattr(deploy.subprocess, "run", fake_run)
+    monkeypatch.setattr(topology.subprocess, "run", fake_run)
+    monkeypatch.setattr(docker_events.subprocess, "Popen", _FakePopen)
+
+    metrics.sample_docker_stats("")
+    deploy._inspect_images("")
+    topology._inspect_all("")
+    list(docker_events.stream_docker_events(""))
+    assert len(seen_cmds) == 4
+    assert all("--context" not in cmd for cmd in seen_cmds)
+
+    seen_cmds.clear()
+    metrics.sample_docker_stats("myctx")
+    assert seen_cmds[0][:3] == ["docker", "--context", "myctx"]
+
+
+def test_ws_handles_malformed_json_and_non_dict_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    @contextmanager
+    def _fake_conn(**_kw):
+        yield object()
+
+    monkeypatch.setattr(appmod.db, "connect", _fake_conn)
+    monkeypatch.setattr(
+        "jarvis.gateway.deps.resolve_principal",
+        lambda token, auth_hdr: auth.Principal(actor="op", scopes=auth.ALL_SCOPES),
+    )
+    monkeypatch.setattr(
+        appmod, "resume_or_start",
+        lambda conn, *, actor, conversation_id: Session(conversation_id="c_ws", actor=actor),
+    )
+    monkeypatch.setattr(appmod, "history_for_display", lambda conn, cid: [])
+    monkeypatch.setattr(appmod.presence, "baseline_presence", lambda conn: "idle")
+    monkeypatch.setattr(
+        convo, "respond",
+        lambda conn, sess, text: convo.TurnResult(route=convo.TurnRoute.answer, message="ok"),
+    )
+    monkeypatch.setattr("jarvis.voice.tts.available", lambda: False)
+
+    with TestClient(appmod.app).websocket_connect("/ws") as ws:
+        assert ws.receive_json()["kind"] == "ready"
+        assert ws.receive_json()["kind"] == "presence"
+
+        ws.send_text("{bad json")
+        err1 = ws.receive_json()
+        assert err1["kind"] == "error"
+
+        ws.send_text("[1, 2, 3]")
+        err2 = ws.receive_json()
+        assert err2["kind"] == "error"
+
+        ws.send_text("null")
+        err3 = ws.receive_json()
+        assert err3["kind"] == "error"
+
+        # Connection stays alive and handles valid messages afterward.
+        ws.send_json({"text": "hello"})
+        assert ws.receive_json() == {"kind": "presence", "state": "thinking"}
+        turn = ws.receive_json()
+        assert turn["kind"] == "turn" and turn["result"]["message"] == "ok"

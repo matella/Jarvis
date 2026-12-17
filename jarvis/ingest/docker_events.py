@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 
 from jarvis import ids
 from jarvis.config import get_settings
+from jarvis.core.remote import docker_cmd
 from jarvis.events.models import Event, Severity
 from jarvis.events.stream import get_redis, publish_event
 
@@ -92,10 +93,10 @@ def map_event(raw: dict) -> Event | None:
 
 def stream_docker_events(context: str) -> Iterator[dict]:
     """Yield raw Docker event dicts from `docker events` over the given context."""
-    cmd = [
-        "docker", "--context", context, "events",
+    cmd = docker_cmd(
+        context, "events",
         "--filter", "type=container", "--format", "{{json .}}",
-    ]
+    )
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     assert proc.stdout is not None
     try:

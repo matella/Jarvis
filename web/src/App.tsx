@@ -104,38 +104,40 @@ export default function App() {
   );
 
   return (
-    <LoginGate>
-      <div className="atmosphere grain scanlines relative flex h-full flex-col bg-void">
-        <TopBar
-          presence={presence} conn={conn} surface={surface} onSurface={setSurface}
-          onSettings={() => setSettingsOpen(true)}
-        />
-        <main className="relative min-h-0 flex-1">
-          {surface === "presence" && (
-            <PresenceMode
-              presence={presence} onSend={send} disabled={disabled} mic={mic} thinking={thinking}
-              artifact={presenceArtifact}
-              onDismiss={() => setDismissedArtifactTurn(artifactTurn?.id ?? null)}
-            />
-          )}
-          {surface === "console" && (
-            <ConsoleMode
-              presence={presence} turns={turns} onSend={send} disabled={disabled} mic={mic}
-              thinking={thinking}
-            />
-          )}
-          {surface === "insight" && (
-            <InsightMode tab={insightTab} onTab={setInsightTab} onInspect={setInspecting} />
-          )}
-          {surface === "workspace" && <Workspace />}
-        </main>
+    <>
+      <LoginGate onOpenSettings={() => setSettingsOpen(true)}>
+        <div className="atmosphere grain scanlines relative flex h-full flex-col bg-void">
+          <TopBar
+            presence={presence} conn={conn} surface={surface} onSurface={setSurface}
+            onSettings={() => setSettingsOpen(true)}
+          />
+          <main className="relative min-h-0 flex-1">
+            {surface === "presence" && (
+              <PresenceMode
+                presence={presence} onSend={send} disabled={disabled} mic={mic} thinking={thinking}
+                artifact={presenceArtifact}
+                onDismiss={() => setDismissedArtifactTurn(artifactTurn?.id ?? null)}
+              />
+            )}
+            {surface === "console" && (
+              <ConsoleMode
+                presence={presence} turns={turns} onSend={send} disabled={disabled} mic={mic}
+                thinking={thinking}
+              />
+            )}
+            {surface === "insight" && (
+              <InsightMode tab={insightTab} onTab={setInsightTab} onInspect={setInspecting} />
+            )}
+            {surface === "workspace" && <Workspace />}
+          </main>
 
-        <CommandPalette open={palette.open} setOpen={palette.setOpen} commands={commands} />
-        {inspecting && (
-          <DecisionInspector intentId={inspecting} onClose={() => setInspecting(null)} />
-        )}
-        {settingsOpen && <ConnectionSettings onClose={() => setSettingsOpen(false)} />}
-      </div>
-    </LoginGate>
+          <CommandPalette open={palette.open} setOpen={palette.setOpen} commands={commands} />
+          {inspecting && (
+            <DecisionInspector intentId={inspecting} onClose={() => setInspecting(null)} />
+          )}
+        </div>
+      </LoginGate>
+      {settingsOpen && <ConnectionSettings onClose={() => setSettingsOpen(false)} />}
+    </>
   );
 }

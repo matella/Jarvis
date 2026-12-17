@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from jarvis.connectors.qbittorrent import _ETA_INFINITY, summarize
 
 
@@ -25,3 +27,38 @@ def test_summarize_counts_speed_and_filters_infinite_eta() -> None:
 def test_summarize_sanitizes_names() -> None:
     s = summarize([{"name": "ratio email a@b.com", "state": "downloading", "progress": 0.2}], {})
     assert "a@b.com" not in s["items"][0]["name"]  # PII redacted before it hits the spine
+
+
+def test_qbittorrent_enforces_egress_allowlist_and_redirect_guard(monkeypatch) -> None:
+    import urllib.request
+
+    from jarvis.connectors import qbittorrent
+    from jarvis.security import egress
+
+    monkeypatch.setattr(egress, "get_settings", lambda: type("S", (), {"egress_allowlist": []})())
+    with pytest.raises(egress.EgressBlocked):
+        qbittorrent._opener("http://qbit.lan:8080")
+    with pytest.raises(egress.EgressBlocked):
+        qbittorrent._get(None, "http://qbit.lan:8080", "/api/v2/torrents/info")
+
+    monkeypatch.setattr(
+        egress, "get_settings", lambda: type("S", (), {"egress_allowlist": ["qbit.lan"]})(),
+    )
+    monkeypatch.setattr(
+        qbittorrent, "get_provider",
+        lambda: type("P", (), {"required": staticmethod(lambda k: "v")})(),
+    )
+
+    built_handlers: list = []
+
+    class _FakeOpener:
+        def open(self, req, timeout=10):
+            return type("R", (), {"read": staticmethod(lambda: b"Ok.")})()
+
+    def fake_build_opener(*handlers):
+        built_handlers.extend(handlers)
+        return _FakeOpener()
+
+    monkeypatch.setattr(urllib.request, "build_opener", fake_build_opener)
+    qbittorrent._opener("http://qbit.lan:8080")
+    assert egress._AllowlistRedirectHandler in built_handlers

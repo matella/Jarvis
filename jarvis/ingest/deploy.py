@@ -13,6 +13,7 @@ import psycopg
 
 from jarvis import db, ids
 from jarvis.config import get_settings
+from jarvis.core.remote import docker_cmd
 from jarvis.events.models import Event, Severity, utcnow
 from jarvis.events.stream import emit_event
 
@@ -22,15 +23,15 @@ ImageState = tuple[str, str, str]
 
 def _inspect_images(context: str) -> list[ImageState]:
     proc = subprocess.run(
-        ["docker", "--context", context, "ps", "--format", "{{.Names}}"],
+        docker_cmd(context, "ps", "--format", "{{.Names}}"),
         capture_output=True, text=True, timeout=30,
     )
     names = proc.stdout.split()
     if not names:
         return []
     inspected = subprocess.run(
-        ["docker", "--context", context, "inspect",
-         "--format", "{{.Name}}|{{.Config.Image}}|{{.Image}}", *names],
+        docker_cmd(context, "inspect",
+                   "--format", "{{.Name}}|{{.Config.Image}}|{{.Image}}", *names),
         capture_output=True, text=True, timeout=60,
     )
     out: list[ImageState] = []

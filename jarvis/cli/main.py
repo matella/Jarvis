@@ -940,9 +940,14 @@ def plan_run(
     simulate: bool = typer.Option(False, "--simulate", help="Preview actions; touch nothing"),
 ) -> None:
     """Execute (or simulate) a previously-built plan by id."""
-    from jarvis.core.plan_executor import execute_plan
+    from jarvis.core.plan_executor import PlanNotFound, execute_plan
+    from jarvis.core.planner import PlanRejected
 
-    _render_plan(execute_plan(plan_id, simulate=simulate))
+    try:
+        _render_plan(execute_plan(plan_id, simulate=simulate))
+    except (PlanNotFound, PlanRejected) as exc:
+        console.print(f"[red]plan cannot run[/red] {exc}")
+        raise typer.Exit(code=1) from exc
 
 
 @plan_app.command("show")

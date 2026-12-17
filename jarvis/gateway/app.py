@@ -397,11 +397,18 @@ async def _serve_ws(socket: WebSocket) -> None:
 
     try:
         while True:
-            msg = await socket.receive_json()
+            try:
+                msg = await socket.receive_json()
+            except (ValueError, KeyError, TypeError):
+                await socket.send_json({"kind": "error", "detail": "invalid json frame"})
+                continue
+            if not isinstance(msg, dict):
+                await socket.send_json({"kind": "error", "detail": "invalid frame payload"})
+                continue
             # Continuous listen ("Hey Jarvis"): 16kHz PCM16 chunks stream in; openwakeword fires
             # the gate, then frames buffer until trailing silence → same STT → respond path.
             # Privacy: nothing is buffered before the wake word (WakeGate guarantee).
-            if (msg or {}).get("kind") == "wake_chunk":
+            if msg.get("kind") == "wake_chunk":
                 from jarvis.voice import wakeword
                 from jarvis.voice.tts import _pcm_to_wav
 
@@ -442,13 +449,13 @@ async def _serve_ws(socket: WebSocket) -> None:
                     await _restore_presence()
                     continue
             # Voice transport: audio in → STT → the SAME conversation path; TTS audio back out.
-            elif (msg or {}).get("kind") == "audio":
+            elif msg.get("kind") == "audio":
                 utterance = await _transcribe(socket, msg.get("wav", ""))
                 if not utterance:
                     await _restore_presence()
                     continue
             else:
-                utterance = str((msg or {}).get("text", "")).strip()
+                utterance = str(msg.get("text") or "").strip()
             if not utterance:
                 continue
             await _send_presence(socket, presence.THINKING)

@@ -96,3 +96,64 @@ def test_ingest_skips_already_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sync.triage, "classify", lambda **k: triaged.append("TRIAGED") or Triage())
     n = sync.ingest_raw([("9", _raw())], account="default", conn_factory=_fake_conn)
     assert n == 0 and triaged == []  # no re-triage / re-upsert of seen mail
+
+
+def test_parse_full_missing_message_id_is_none() -> None:
+    m = EmailMessage()
+    m["From"] = "a@b.com"
+    m["Subject"] = "No MID"
+    m.set_content("hello")
+    msg = sync.parse_full(m.as_bytes(), uid="10", account="default")
+    assert msg.message_id is None
+
+
+def test_sync_account_enforces_egress_and_passes_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import imaplib
+
+    from jarvis.connectors.mail import MailAccount
+    from jarvis.security.egress import EgressBlocked
+
+    acct = MailAccount("default", "imap.evil.lan", 993, "U", "P")
+    monkeypatch.setattr("jarvis.connectors.mail._accounts", lambda: [acct])
+    monkeypatch.setattr(
+        "jarvis.security.secrets.get_provider",
+        lambda: type("P", (), {"required": staticmethod(lambda k: "v")})(),
+    )
+
+    monkeypatch.setattr("jarvis.security.egress.allowed", lambda host: False)
+    with pytest.raises(EgressBlocked):
+        sync.sync_account()
+
+    seen: dict = {}
+
+    class _FakeIMAP:
+        def __init__(self, host: str, port: int, *, timeout: int | None = None) -> None:
+            seen["host"], seen["port"], seen["timeout"] = host, port, timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def login(self, u, p):
+            return "OK", []
+
+        def select(self, mailbox):
+            return "OK", [b"0"]
+
+        def search(self, *a):
+            return "OK", [b""]
+
+    @contextmanager
+    def _fake_conn():
+        yield object()
+
+    monkeypatch.setattr("jarvis.security.egress.allowed", lambda host: True)
+    monkeypatch.setattr(imaplib, "IMAP4_SSL", _FakeIMAP)
+    monkeypatch.setattr(sync.db, "connect", _fake_conn)
+    monkeypatch.setattr(sync.repository, "existing_uids", lambda conn, acct, uids: set())
+    assert sync.sync_account() == 0
+    assert seen == {"host": "imap.evil.lan", "port": 993, "timeout": 30}

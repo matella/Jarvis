@@ -52,15 +52,17 @@ def run_backup() -> dict:
         with open(offbox, "wb") as fh:
             fh.write(blob)
 
-        # copy to the remote box too
-        from jarvis.core.remote import ssh_cmd
-        qdir = shlex.quote(s.backup_remote_dir)
-        qdest = shlex.quote(f"{s.backup_remote_dir.rstrip('/')}/{name}")
-        remote_cmd = f"mkdir -p {qdir} && cat > {qdest}"
-        subprocess.run(
-            ssh_cmd(s.remote_ssh, remote_cmd),
-            input=blob, capture_output=True, timeout=120, check=True,
-        )
+        # copy to the remote box too when configured
+        remote_ssh = (s.remote_ssh or "").strip()
+        if remote_ssh:
+            from jarvis.core.remote import ssh_cmd
+            qdir = shlex.quote(s.backup_remote_dir)
+            qdest = shlex.quote(f"{s.backup_remote_dir.rstrip('/')}/{name}")
+            remote_cmd = f"mkdir -p {qdir} && cat > {qdest}"
+            subprocess.run(
+                ssh_cmd(remote_ssh, remote_cmd),
+                input=blob, capture_output=True, timeout=120, check=True,
+            )
         _prune(s)
         emit_event(_event("backup.completed", Severity.info, file=name, bytes=len(blob)))
         return {"file": name, "bytes": len(blob), "offbox": offbox}
@@ -74,11 +76,14 @@ def _prune(s) -> None:
         if os.path.isdir(s.backup_offbox_dir) else []
     for old in _files_to_prune(offbox, s.backup_retention_count):
         os.remove(os.path.join(s.backup_offbox_dir, old))
-    # remote: keep newest N
+    # remote: keep newest N when configured
+    remote_ssh = (s.remote_ssh or "").strip()
+    if not remote_ssh:
+        return
     from jarvis.core.remote import ssh_cmd
     qdir = shlex.quote(s.backup_remote_dir.rstrip("/"))
     subprocess.run(
-        ssh_cmd(s.remote_ssh,
+        ssh_cmd(remote_ssh,
                 f"ls -1t {qdir}/jarvis-*.sql.gz 2>/dev/null | "
                 f"tail -n +{s.backup_retention_count + 1} | xargs -r rm -f"),
         capture_output=True, timeout=30,

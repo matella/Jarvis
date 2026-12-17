@@ -80,3 +80,42 @@ def test_plugins_cannot_shadow_builtin(tmp_path) -> None:
     from jarvis.tools.registry import get_tool
     # the real built-in (a subprocess docker restart, not an HTTP call) is still in place
     assert get_tool("docker.restart_container").run.__module__ == "jarvis.tools.registry"
+
+
+def test_build_tool_passes_method_and_omits_content_type_without_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict] = []
+
+    def fake_guarded(url: str, *, timeout: float = 10.0, data=None, headers=None, method=None):
+        calls.append({"url": url, "data": data, "headers": headers, "method": method})
+        return type("R", (), {"read": staticmethod(lambda: b"ok")})()
+
+    monkeypatch.setattr("jarvis.security.egress.guarded_request", fake_guarded)
+
+    put_tool = build_tool(_manifest(
+        name="ha.update", method="put", url="http://ha.lan/api/{id}",
+        body={"state": "{val}"}, args=["id", "val"], headers={"X-Custom": "1"},
+    ))
+    put_tool.run({"id": "1", "val": "on"}, timeout_s=5)
+    assert calls[-1]["method"] == "PUT"
+    assert calls[-1]["data"] == b'{"state": "on"}'
+    assert calls[-1]["headers"] == {"Content-Type": "application/json", "X-Custom": "1"}
+
+    post_nobody = build_tool(_manifest(
+        name="jellyseerr.approve", method="POST",
+        url="http://jellyseerr:5055/api/v1/request/{request_id}/approve",
+        args=["request_id"], headers={"X-Api-Key": "k"},
+    ))
+    post_nobody.run({"request_id": "42"}, timeout_s=5)
+    assert calls[-1]["method"] == "POST"
+    assert calls[-1]["data"] is None
+    assert calls[-1]["headers"] == {"X-Api-Key": "k"}
+
+    get_tool = build_tool(_manifest(
+        name="svc.get", method="GET", url="http://svc.lan/{id}", args=["id"],
+    ))
+    get_tool.run({"id": "7"}, timeout_s=5)
+    assert calls[-1]["method"] == "GET"
+    assert calls[-1]["data"] is None
+    assert calls[-1]["headers"] == {}

@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 from jarvis import db
-from jarvis.core.planner import execution_order
+from jarvis.core.planner import PlanRejected, execution_order
 from jarvis.core.policies import check_blast_radius, check_rate_limit
 from jarvis.intents import service
 from jarvis.intents.models import Intent, IntentReasoning, Risk
@@ -137,6 +137,10 @@ def execute_plan(plan_id: str, *, simulate: bool = False) -> Plan:
         plan = get_plan(conn, plan_id)
         if plan is None:
             raise PlanNotFound(plan_id)
+        if plan.status not in (PlanStatus.proposed, PlanStatus.simulated):
+            raise PlanRejected(
+                f"plan {plan_id} has status {plan.status.value!r} and cannot be executed"
+            )
 
         check_blast_radius(plan.entities())
         action_steps = [s for s in plan.steps if s.kind is StepKind.action]

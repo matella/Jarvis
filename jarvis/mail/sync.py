@@ -109,9 +109,11 @@ def parse_full(raw: bytes, *, uid: str, account: str, folder: str = "INBOX") -> 
     msg: Any = message_from_bytes(raw, policy=policy.default)
     body = _body_text(msg).strip()[:_BODY_LIMIT]
     to_raw = str(msg.get("To", ""))
+    raw_mid = msg.get("Message-ID")
+    message_id = str(raw_mid) if raw_mid else None
     return CachedMessage(
         account=account, uid=uid, folder=folder,
-        message_id=str(msg.get("Message-ID")) or None,
+        message_id=message_id,
         from_addr=str(msg.get("From", "")),
         to_addrs=[a.strip() for a in to_raw.split(",") if a.strip()],
         subject=str(msg.get("Subject", "")),
@@ -172,12 +174,15 @@ def sync_account(*, max_messages: int = 50) -> int:  # pragma: no cover — live
     import imaplib
 
     from jarvis.connectors.mail import _accounts  # reuse the configured-account resolver
+    from jarvis.security.egress import EgressBlocked, allowed
     from jarvis.security.secrets import get_provider
 
     provider = get_provider()
     total = 0
     for acct in _accounts():
-        with imaplib.IMAP4_SSL(acct.imap_host, acct.imap_port) as imap:
+        if not allowed(acct.imap_host):
+            raise EgressBlocked(f"IMAP host {acct.imap_host!r} is not allowlisted")
+        with imaplib.IMAP4_SSL(acct.imap_host, acct.imap_port, timeout=30) as imap:
             imap.login(provider.required(acct.user_secret), provider.required(acct.pass_secret))
             imap.select("INBOX")
             _typ, data = imap.search(None, "ALL")

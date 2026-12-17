@@ -62,14 +62,21 @@ def summarize(torrents: list[dict], transfer: dict) -> dict[str, Any]:
 
 def _opener(base: str):
     """Log in and return a cookie-bearing opener (or raise on failure)."""
+    from jarvis.security.egress import _AllowlistRedirectHandler, check_url
+
+    login_url = base + "/api/v2/auth/login"
+    check_url(login_url)
     provider = get_provider()
     user = provider.required("QBITTORRENT_USER")
     password = provider.required("QBITTORRENT_PASS")
     cj = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    opener = urllib.request.build_opener(
+        _AllowlistRedirectHandler,
+        urllib.request.HTTPCookieProcessor(cj),
+    )
     data = urllib.parse.urlencode({"username": user, "password": password}).encode()
     req = urllib.request.Request(  # noqa: S310 — operator-configured internal service
-        base + "/api/v2/auth/login", data=data,
+        login_url, data=data,
         headers={"Referer": base, "Content-Type": "application/x-www-form-urlencoded"},
     )
     opener.open(req, timeout=10).read()  # 200/204 + sets SID cookie; raises on bad creds/host
@@ -77,7 +84,11 @@ def _opener(base: str):
 
 
 def _get(opener, base: str, path: str) -> Any:
-    req = urllib.request.Request(base + path, headers={"Referer": base})  # noqa: S310
+    from jarvis.security.egress import check_url
+
+    url = base + path
+    check_url(url)
+    req = urllib.request.Request(url, headers={"Referer": base})  # noqa: S310
     return json.loads(opener.open(req, timeout=10).read())
 
 

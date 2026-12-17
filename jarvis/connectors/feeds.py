@@ -109,10 +109,11 @@ def poll_once() -> int:
         for url in s.feed_urls:
             try:
                 body = guarded_request(url, timeout=15).read()
-            except Exception as exc:  # noqa: BLE001 — egress-blocked or fetch error; skip this feed
+                items = parse_feed(body)
+            except Exception as exc:  # noqa: BLE001 — egress-blocked, fetch, or parse error; skip
                 print(f"[feeds] {url} failed: {exc!r}", flush=True)
                 continue
-            for item in parse_feed(body)[: s.feed_max_items]:
+            for item in items[: s.feed_max_items]:
                 if _emit_item(conn, item, url):
                     emitted += 1
     return emitted
